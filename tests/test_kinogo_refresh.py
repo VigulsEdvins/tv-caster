@@ -89,3 +89,14 @@ def test_resume_after_long_pause_recasts_right_away():
         httpd.shutdown(); httpd.server_close()
         server.state.current_session_id = old
         server.active_sessions.pop(sid, None)
+
+
+def test_tv_gets_the_kinogo_page_not_the_cinemar_link():
+    """The TV sends serverState.url back (favorites, episode picks): it must be the page, the cinemar link expires."""
+    server.toggle_favorite(PAGE, "Голодные игры")
+    with mock.patch.dict(server.app_state, {"url": PAGE, "episode": None}), \
+         mock.patch.object(server.casting, "normalize_url", lambda u: "https://cinemar.cc/embed/1/+token"), \
+         mock.patch.object(server.casting, "neighbor_episode", lambda *a: None):
+        payload = server.build_tv_state_payload()
+    assert payload["url"] == PAGE
+    assert payload["is_favorite"]

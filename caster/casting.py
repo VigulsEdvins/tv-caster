@@ -646,7 +646,8 @@ def tracker_loop():
             print("Tracker error:", e)
 
 def build_tv_state_payload():
-    url = normalize_url(app_state.get("url") or "")
+    page = app_state.get("url") or ""  # what the TV sends back (favorites, episodes): not the expiring cinemar link
+    url = normalize_url(page)
     cached = _inspect_cache.get(url) or {}
     active_tv_sid = tv_player_state.get("session_id") or state.current_session_id
     info = active_sessions.get(active_tv_sid) or active_sessions.get(state.current_session_id) or {}
@@ -699,7 +700,7 @@ def build_tv_state_payload():
         if first_eps:
             top_translations = first_eps[0].get("translations") or []
     hist_payload = build_tv_history_payload()
-    cur_hist_item = next((it for it in hist_payload if it.get("url") == url), None)
+    cur_hist_item = next((it for it in hist_payload if it.get("url") in (page, url)), None)
     cur_watched_eps = cur_hist_item.get("watched_episodes", {}) if cur_hist_item else {}
     cur_thumb = (cur_hist_item.get("thumb") if cur_hist_item else "") or cached.get("thumb") or ""
     return {
@@ -707,7 +708,7 @@ def build_tv_state_payload():
         "stage": app_state.get("stage", "extract"),
         "status_text": app_state.get("status_text", ""),
         "title": app_state.get("title") or tv_player_state.get("title") or "No media playing",
-        "url": url,
+        "url": page,
         "stream_url": stream_url,
         "mp4_url": mp4_url,
         "ts_url": ts_url,
@@ -742,6 +743,6 @@ def build_tv_state_payload():
         "error_hint": app_state.get("error_hint", ""),
         "history": hist_payload,
         "favorites": build_tv_favorites_payload(),
-        "is_favorite": is_favorite(url),
+        "is_favorite": is_favorite(page) or is_favorite(url),
         "watched_episodes": cur_watched_eps,
     }
