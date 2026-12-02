@@ -6,7 +6,7 @@ import server
 def test_queue_flow(tmp_path, monkeypatch):
     monkeypatch.setattr(server.history, "QUEUE_FILE", str(tmp_path / "queue.json"))
     started = []
-    monkeypatch.setattr(server, "handle_cast_request", lambda **kw: started.append(kw))
+    monkeypatch.setattr(server.casting, "handle_cast_request", lambda **kw: started.append(kw))
 
     assert server.load_queue() == []
     q = server.queue_add([{"url": "https://a/1", "title": "A"}, {"url": "https://b/2", "title": "B", "episode": "s01e02"}, {"url": ""}])

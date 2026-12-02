@@ -102,7 +102,7 @@ class TestDirectStreamMode(unittest.TestCase):
         fake = {"title": "Чужая жизнь", "kind": "series", "translations": [], "thumb": "https://img.example/p.jpg",
                 "seasons": [{"id": "s01", "title": "Сезон 1", "episodes": [{"id": "s01e%02d" % n, "title": f"Серия {n}"} for n in range(1, 7)]}]}
         # live site markup changes often, so the structure is stubbed and only the inspect wiring is checked
-        with mock.patch.object(server, "nextembed_structure", return_value=fake):
+        with mock.patch.object(server.links, "nextembed_structure", return_value=fake):
             info = server.inspect_url(kinogo_url)
         self.assertTrue(info.get("ok"))
         self.assertEqual(info.get("kind"), "series")

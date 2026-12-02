@@ -35,7 +35,7 @@ def _upstream(asked):
 
 
 def test_chunked_whole_and_ranged(monkeypatch):
-    monkeypatch.setattr(server, "_PROXY_CHUNK", 300_000)
+    monkeypatch.setattr(server.streaming, "_PROXY_CHUNK", 300_000)
     asked = []
     up = _upstream(asked)
     fed = []

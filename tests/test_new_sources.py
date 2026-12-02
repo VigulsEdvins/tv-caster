@@ -107,7 +107,7 @@ class TestLive(unittest.TestCase):
         proc.poll.side_effect = [None, 1, 1]
         dropped = []
         try:
-            with mock.patch.object(server.subprocess, "Popen", return_value=proc), mock.patch.object(server, "tv_cast_url"):
+            with mock.patch.object(server.subprocess, "Popen", return_value=proc), mock.patch.object(server.streaming, "tv_cast_url"):
                 server.stream_dash_live(sid, "t", ["u1", "u2"], 10, 0, "1.0x", None, on_drop=lambda: dropped.append(1))
         finally:
             server.active_sessions.pop(sid, None)
@@ -335,7 +335,7 @@ class TestSessionLimits(unittest.TestCase):
         self.saved = (dict(server.active_sessions), server.state.current_session_id, dict(server._direct_sessions))
         server.active_sessions.clear()
         server._direct_sessions.clear()
-        p = mock.patch.object(server, "cleanup_cache")
+        p = mock.patch.object(server.casting, "cleanup_cache")
         p.start()
         self.addCleanup(p.stop)
         self.addCleanup(self._restore)

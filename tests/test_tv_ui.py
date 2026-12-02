@@ -106,7 +106,7 @@ class TestTVPlayerUI(unittest.TestCase):
         server.app_state.update(url="https://youtu.be/x", status="playing", status_text="Играет на ТВ")
         started = []
         try:
-            with mock.patch.object(server, "handle_cast_request", lambda **kw: started.append(kw)):
+            with mock.patch.object(server.http_handler, "handle_cast_request", lambda **kw: started.append(kw)):
                 req = urllib.request.Request(f"{self.base_url}/api/tv/action", data=json.dumps(payload).encode(),
                                              headers={"Content-Type": "application/json"}, method="POST")
                 urllib.request.urlopen(req, timeout=5).read()

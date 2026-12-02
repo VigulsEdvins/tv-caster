@@ -37,10 +37,10 @@ class TestPendingSeek(unittest.TestCase):
         server.tv_player_state.pop("pending_seek", None)
         self.seeks = []
         self._orig = server.tv_seek
-        server.tv_seek = lambda t: self.seeks.append(float(t))
+        server.http_handler.tv_seek = lambda t: self.seeks.append(float(t))
 
     def tearDown(self):
-        server.tv_seek = self._orig
+        server.http_handler.tv_seek = self._orig
         server.active_sessions.pop(self.sid, None)
         server.tv_player_state.pop("pending_seek", None)
 

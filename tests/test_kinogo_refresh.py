@@ -19,14 +19,16 @@ def test_expired_cinemar_link_is_refreshed():
             raise Exception("Kinogo extraction failed: Could not find Cinemar data")
         return {"title": "Kinogo Media (Дубляж)", "stream_url": "https://cdn.example/master.m3u8"}
 
-    with mock.patch.object(server, "extract_kinogo", fake_extract), \
-         mock.patch.object(server, "resolve_kinogo_url", lambda u: server._kinogo_url_cache.get(u, "https://cinemar.cc/embed/1/+fresh")), \
-         mock.patch.object(server, "start_direct_stream", lambda *a, **k: started.append(a)), \
-         mock.patch.object(server, "tv_stop", lambda: None), \
-         mock.patch.object(server, "adb_launch_tv_player", lambda: None), \
-         mock.patch.object(server, "ensure_media_info_cached", lambda u: None), \
-         mock.patch.object(server, "add_history", lambda *a, **k: None), \
-         mock.patch.object(server, "fetch_thumb", lambda u: None):
+    fake_resolve = lambda u: server._kinogo_url_cache.get(u, "https://cinemar.cc/embed/1/+fresh")
+    with mock.patch.object(server.links, "extract_kinogo", fake_extract), \
+         mock.patch.object(server.links, "resolve_kinogo_url", fake_resolve), \
+         mock.patch.object(server.casting, "resolve_kinogo_url", fake_resolve), \
+         mock.patch.object(server.casting, "start_direct_stream", lambda *a, **k: started.append(a)), \
+         mock.patch.object(server.casting, "tv_stop", lambda: None), \
+         mock.patch.object(server.casting, "adb_launch_tv_player", lambda: None), \
+         mock.patch.object(server.casting, "ensure_media_info_cached", lambda u: None), \
+         mock.patch.object(server.casting, "add_history", lambda *a, **k: None), \
+         mock.patch.object(server.casting, "fetch_thumb", lambda u: None):
         server.handle_cast_request(PAGE)
     assert PAGE not in server._kinogo_url_cache
     assert started and started[0][2] == "https://cdn.example/master.m3u8"
@@ -72,7 +74,7 @@ def test_resume_after_long_pause_recasts_right_away():
     server.state.current_session_id = sid
     server.active_sessions[sid] = {"direct_stream": True}
     try:
-        with mock.patch.object(server, "recast_if_expired", calls.append), \
+        with mock.patch.object(server.http_handler, "recast_if_expired", calls.append), \
              mock.patch.dict(server.app_state, {"url": None}):  # keep the real history.json untouched
             report("PLAYING")
             report("PAUSED_PLAYBACK")
