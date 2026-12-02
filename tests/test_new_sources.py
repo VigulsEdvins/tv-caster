@@ -285,7 +285,7 @@ class TestTvPicker(unittest.TestCase):
         tmp = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
         tmp.close()
         self.addCleanup(os.remove, tmp.name)
-        p = mock.patch.object(server, "TV_STATE_FILE", tmp.name)
+        p = mock.patch.object(server.tv, "TV_STATE_FILE", tmp.name)
         p.start()
         self.addCleanup(p.stop)
         self.state_file = tmp.name
@@ -304,14 +304,14 @@ class TestTvPicker(unittest.TestCase):
         box = {"ip": "10.0.0.9", "name": server.PLAYER_NAME, "player": True, "controls": self.PHILIPS["controls"]}
         server.select_tv(box)
         self.assertEqual(json.load(open(self.state_file))["player"], True)
-        with mock.patch.object(server, "discover_renderers", return_value=[self.PHILIPS]):
+        with mock.patch.object(server.tv, "discover_renderers", return_value=[self.PHILIPS]):
             server.refresh_tv()  # the only renderer found must not replace the chosen box
         self.assertEqual((server.TV["ip"], server.TV["name"]), ("10.0.0.9", server.PLAYER_NAME))
 
     def test_single_renderer_is_still_auto_selected_without_a_player_choice(self):
         server.TV["player"] = False
         server.TV["ip"] = "10.0.0.99"
-        with mock.patch.object(server, "discover_renderers", return_value=[self.PHILIPS]):
+        with mock.patch.object(server.tv, "discover_renderers", return_value=[self.PHILIPS]):
             server.refresh_tv()
         self.assertEqual(server.TV["ip"], "10.0.0.2")
 
@@ -332,7 +332,7 @@ class TestEnvironment(unittest.TestCase):
 
 class TestSessionLimits(unittest.TestCase):
     def setUp(self):
-        self.saved = (dict(server.active_sessions), server.current_session_id, dict(server._direct_sessions))
+        self.saved = (dict(server.active_sessions), server.state.current_session_id, dict(server._direct_sessions))
         server.active_sessions.clear()
         server._direct_sessions.clear()
         p = mock.patch.object(server, "cleanup_cache")
@@ -343,7 +343,7 @@ class TestSessionLimits(unittest.TestCase):
     def _restore(self):
         server.active_sessions.clear()
         server.active_sessions.update(self.saved[0])
-        server.current_session_id = self.saved[1]
+        server.state.current_session_id = self.saved[1]
         server._direct_sessions.clear()
         server._direct_sessions.update(self.saved[2])
 
@@ -365,7 +365,7 @@ class TestSessionLimits(unittest.TestCase):
         self.assertLessEqual(len(server.active_sessions), server.KEEP_FINISHED_SESSIONS + 1)
         self.assertNotIn(1, server.active_sessions)
         self.assertNotIn(1, server._direct_sessions)
-        self.assertIn(server.current_session_id, server.active_sessions)
+        self.assertIn(server.state.current_session_id, server.active_sessions)
 
     def test_cache_put_drops_oldest(self):
         c = {}
@@ -407,7 +407,7 @@ class TestDnsCache(unittest.TestCase):
 
 class TestCache(unittest.TestCase):
     def test_size_cap_drops_oldest(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(server, "CACHE_DIR", d), mock.patch.object(server, "CACHE_MAX_BYTES", 150):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(server.state, "CACHE_DIR", d), mock.patch.object(server.state, "CACHE_MAX_BYTES", 150):
             for i, name in enumerate(["old", "mid", "new"]):
                 p = os.path.join(d, name)
                 open(p, "wb").write(b"x" * 100)

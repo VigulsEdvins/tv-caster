@@ -101,8 +101,8 @@ class TestTVPlayerUI(unittest.TestCase):
     def _action_on_remuxed_stream(self, payload):
         sid = 515151
         server.active_sessions[sid] = {"file": "x.ts", "active": True, "cancel_event": threading.Event(), "procs": set()}
-        saved = (server.current_session_id, dict(server.app_state))
-        server.current_session_id = sid
+        saved = (server.state.current_session_id, dict(server.app_state))
+        server.state.current_session_id = sid
         server.app_state.update(url="https://youtu.be/x", status="playing", status_text="Играет на ТВ")
         started = []
         try:
@@ -117,7 +117,7 @@ class TestTVPlayerUI(unittest.TestCase):
             return server.app_state["status_text"], started[0]
         finally:
             server.active_sessions.pop(sid, None)
-            server.current_session_id = saved[0]
+            server.state.current_session_id = saved[0]
             server.app_state.clear()
             server.app_state.update(saved[1])
 

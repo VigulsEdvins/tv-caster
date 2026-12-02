@@ -1,3 +1,5 @@
+"""TV Caster: entry point. The code lives in caster/*; its names are re-exported here (server.X) for tools and tests.
+Shared state that gets reassigned (current_session_id) is only in caster.state: use state.current_session_id."""
 import ast
 import base64
 import concurrent.futures
@@ -35,1102 +37,11 @@ from extractors.mover import is_mover, extract_mover
 from extractors.liveball import is_liveball, extract_liveball, is_liveball_home, liveball_match_url, liveball_matches
 from extractors.sportacentrs import is_sportacentrs, extract_sportacentrs
 from extractors.seasonvar import is_seasonvar, seasonvar_structure
+from caster import state, local_media, history, tv
 
-TV_IP = "192.168.1.105"
-TV_PORT = 38388
-SERVER_PORT = 8080
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CACHE_DIR = os.path.join(BASE_DIR, "media_cache")
-CURRENT_FILE = os.path.join(CACHE_DIR, "current.ts")
-HISTORY_FILE = os.path.join(BASE_DIR, "history.json")
-FAVORITES_FILE = os.path.join(BASE_DIR, "favorites.json")
-# Optional venv with yt-dlp and imageio-ffmpeg; override with TV_CASTER_VENV
-CACHE_MAX_BYTES = 4 * 1024 ** 3  # keep at most ~4 GB of old cache files (the ones in use are never removed)
-CACHE_MAX_AGE = 45 * 60  # seconds; older cache files are removed when a new cast starts
+for _m in (state, local_media, history, tv,):
+    globals().update({k: v for k, v in vars(_m).items() if not k.startswith("__") and k != "current_session_id"})
 
-os.makedirs(CACHE_DIR, exist_ok=True)
-
-def cleanup_cache(keep=(), max_age=CACHE_MAX_AGE):
-    now = time.time()
-    for name in os.listdir(CACHE_DIR):
-        path = os.path.join(CACHE_DIR, name)
-        try:
-            if path in keep or not os.path.isfile(path):
-                continue
-            if now - os.path.getmtime(path) >= max_age:
-                os.remove(path)
-        except OSError:
-            pass
-    # size cap: long films leave multi-GB files, drop the oldest ones first until the cache fits
-    files = []
-    for name in os.listdir(CACHE_DIR):
-        path = os.path.join(CACHE_DIR, name)
-        try:
-            if os.path.isfile(path) and path not in keep:
-                files.append((os.path.getmtime(path), os.path.getsize(path), path))
-        except OSError:
-            pass
-    total = sum(f[1] for f in files)
-    for _, size, path in sorted(files):
-        if total <= CACHE_MAX_BYTES:
-            break
-        try:
-            os.remove(path)
-            total -= size
-        except OSError:
-            pass
-
-# State management
-app_state = {
-    "status": "idle", # idle, preparing, downloading, remuxing, casting, playing, error
-    "status_text": "Ready to cast",
-    "title": "No media playing",
-    "url": "",
-    "download_progress": 0,
-    "download_speed": "0 MB/s",
-    "total_size": "0 MB",
-    "last_error": "",
-    "error_hint": "",
-    "stage": "extract",  # extract, download, convert, tv
-    "started_at": 0,
-    "audio_tracks": [],
-    "audio_index": 0,
-    "opts": {},
-    "episode": None,
-}
-active_sessions = {}
-current_session_id = 0
-session_lock = threading.Lock()
-
-def get_ffmpeg():
-    import sys
-    system_ffmpeg = shutil.which("ffmpeg")
-    if system_ffmpeg:
-        return system_ffmpeg
-    sys.path.extend(glob.glob(os.path.join(VENV_DIR, "lib", "python3*", "site-packages")))
-    import imageio_ffmpeg
-    return imageio_ffmpeg.get_ffmpeg_exe()
-
-def get_local_ip():
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect((TV_IP, 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
-        return "192.168.1.116"
-
-LOCAL_IP = get_local_ip()
-
-# ---------------- TV (DLNA renderer) discovery ----------------
-TV_STATE_FILE = os.path.join(BASE_DIR, "tv.json")
-SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
-TV = {
-    "ip": TV_IP,
-    "name": "TV",
-    "online": True,
-    "controls": {
-        "AVTransport": {"url": f"http://{TV_IP}:{TV_PORT}/serviceControl/AVTransport",
-                        "type": "urn:schemas-upnp-org:service:AVTransport:1"},
-        "RenderingControl": {"url": f"http://{TV_IP}:{TV_PORT}/serviceControl/RenderingControl",
-                             "type": "urn:schemas-upnp-org:service:RenderingControl:1"},
-    },
-}
-tv_lock = threading.Lock()
-_last_discover = 0.0
-
-def _localname(tag):
-    return tag.rsplit('}', 1)[-1]
-
-def ssdp_search(timeout=3.0):
-    """Return {ip: location_url} for UPnP MediaRenderers on the LAN."""
-    found = {}
-    msg = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\n"
-           "MX: 2\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n").encode()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-    try:
-        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
-        try:
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(LOCAL_IP))
-        except OSError:
-            pass
-        sock.settimeout(0.5)
-        for _ in range(2):
-            sock.sendto(msg, ("239.255.255.250", 1900))
-        end = time.time() + timeout
-        while time.time() < end:
-            try:
-                data, addr = sock.recvfrom(65535)
-            except socket.timeout:
-                continue
-            m = re.search(r'(?im)^location:\s*(\S+)', data.decode('utf-8', 'ignore'))
-            if m:
-                found[addr[0]] = m.group(1)
-    except OSError as e:
-        print("SSDP error:", e)
-    finally:
-        sock.close()
-    return found
-
-def describe_renderer(ip, location):
-    req = urllib.request.Request(location, headers={"User-Agent": "tv-caster"})
-    with urllib.request.urlopen(req, timeout=4) as r:
-        root = ET.fromstring(r.read())
-    name = ip
-    base = location
-    controls = {}
-    for el in root.iter():
-        tag = _localname(el.tag)
-        if tag == "friendlyName" and el.text and name == ip:
-            name = el.text.strip()
-        elif tag == "URLBase" and el.text:
-            base = el.text.strip()
-        elif tag == "service":
-            st = cu = None
-            for ch in el:
-                if _localname(ch.tag) == "serviceType":
-                    st = (ch.text or "").strip()
-                elif _localname(ch.tag) == "controlURL":
-                    cu = (ch.text or "").strip()
-            for wanted in ("AVTransport", "RenderingControl"):
-                if st and cu and f":service:{wanted}:" in st:
-                    controls[wanted] = {"url": urllib.parse.urljoin(base, cu), "type": st}
-    return {"ip": ip, "name": name, "controls": controls}
-
-def discover_renderers():
-    devices = []
-    for ip, loc in ssdp_search().items():
-        try:
-            dev = describe_renderer(ip, loc)
-            if "AVTransport" in dev["controls"]:
-                devices.append(dev)
-        except Exception as e:
-            print("Renderer description failed for", ip, e)
-    return devices
-
-PLAYER_NAME = "TV Caster Player"
-
-def player_device():
-    """The Android TV box that runs the player app: it has no UPnP, so it is found by its open ADB port instead."""
-    ip = _adb_host.get("ip") or TV_IP
-    try:
-        socket.create_connection((ip, 5555), timeout=1).close()
-    except OSError:
-        return None
-    return {"ip": ip, "name": PLAYER_NAME, "player": True,
-            "controls": {"AVTransport": {"url": f"http://{ip}:{TV_PORT}/serviceControl/AVTransport",
-                                         "type": "urn:schemas-upnp-org:service:AVTransport:1"},
-                         "RenderingControl": {"url": f"http://{ip}:{TV_PORT}/serviceControl/RenderingControl",
-                                              "type": "urn:schemas-upnp-org:service:RenderingControl:1"}}}
-
-def list_tvs(devices=None):
-    """UPnP renderers plus the player box, so the picker offers the device that actually shows the video."""
-    devices = list(refresh_tv() if devices is None else devices)
-    box = player_device()
-    if box and all(d["ip"] != box["ip"] for d in devices):
-        devices.append(box)
-    return devices
-
-def select_tv(dev):
-    with tv_lock:
-        TV["ip"] = dev["ip"]
-        TV["name"] = dev["name"]
-        TV["controls"] = dev["controls"]
-        TV["player"] = bool(dev.get("player"))
-        TV["online"] = True
-    try:
-        with open(TV_STATE_FILE, "w") as f:
-            json.dump({"ip": dev["ip"], "name": dev["name"], "controls": dev["controls"], "player": TV["player"]}, f, indent=2)
-    except OSError:
-        pass
-
-def refresh_tv(prefer_ip=None):
-    """Re-run discovery; keep the current/saved TV if it still answers, else pick the only one found."""
-    global _last_discover
-    _last_discover = time.time()
-    devices = discover_renderers()
-    want = prefer_ip or TV["ip"]
-    for dev in devices:
-        if dev["ip"] == want:
-            select_tv(dev)
-            return devices
-    if TV.get("player") and want == TV["ip"]:
-        return devices  # the chosen player box has no UPnP: do not swap it for the only renderer found
-    if len(devices) == 1:
-        select_tv(devices[0])
-    return devices
-
-def _load_saved_tv():
-    try:
-        with open(TV_STATE_FILE) as f:
-            saved = json.load(f)
-        if saved.get("controls", {}).get("AVTransport"):
-            TV.update({"ip": saved["ip"], "name": saved.get("name", saved["ip"]), "controls": saved["controls"],
-                       "player": bool(saved.get("player"))})
-    except Exception:
-        pass
-
-def _note_tv_failure():
-    TV["online"] = False
-    if time.time() - _last_discover > 30:
-        threading.Thread(target=refresh_tv, daemon=True).start()
-
-_load_saved_tv()
-
-# ---------------- Settings ----------------
-settings = {"autonext": True, "direct_stream": True}
-try:
-    with open(SETTINGS_FILE) as f:
-        settings.update(json.load(f))
-except Exception:
-    pass
-
-def save_settings():
-    try:
-        with open(SETTINGS_FILE, "w") as f:
-            json.dump(settings, f, indent=2)
-    except OSError:
-        pass
-
-# ---------------- History ----------------
-HISTORY_LIMIT = 50
-history_lock = threading.Lock()
-
-def load_history():
-    if os.path.exists(HISTORY_FILE):
-        try:
-            with open(HISTORY_FILE, "r") as f:
-                return json.load(f)
-        except Exception:
-            return []
-    return []
-
-def _save_history(hist):
-    try:
-        tmp = HISTORY_FILE + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(hist, f, indent=2, ensure_ascii=False)
-        os.replace(tmp, HISTORY_FILE)
-    except Exception:
-        pass
-
-def _same(h, url, episode):
-    return h.get("url") == url and (h.get("episode") or None) == (episode or None)
-
-def add_history(title, url, episode=None, **extra):
-    with history_lock:
-        hist = load_history()
-        old = next((h for h in hist if _same(h, url, episode)), {})
-        hist = [h for h in hist if not _same(h, url, episode)]
-        entry = dict(old)
-        entry.update({"title": title, "url": url, "timestamp": int(time.time())})
-        if episode:
-            entry["episode"] = episode
-        entry.update({k: v for k, v in extra.items() if v is not None})
-        hist.insert(0, entry)
-        _save_history(hist[:HISTORY_LIMIT])
-
-def update_history(url, episode=None, **fields):
-    clean_fields = {k: v for k, v in fields.items() if v is not None}
-    if not clean_fields:
-        return
-    with history_lock:
-        hist = load_history()
-        updated = False
-        for h in hist:
-            if episode is None and "thumb" in clean_fields and h.get("url") == url:
-                h.update(clean_fields)
-                updated = True
-            elif _same(h, url, episode):
-                h.update(clean_fields)
-                _save_history(hist)
-                return
-        if updated:
-            _save_history(hist)
-
-def clean_show_title(raw_title: str) -> str:
-    """Strip episode/season/quality/voiceover suffixes to get a clean series/movie title."""
-    t = (raw_title or "").strip()
-    t = re.sub(r"\[.*?\]", "", t)
-    t = re.sub(r"\(.*?\)", "", t)
-    t = re.sub(r"\s*[–—-]*\s*\d+\s*сезон.*", "", t, flags=re.I)
-    t = re.sub(r"\s*[–—-]*\s*\d+\s*серия.*", "", t, flags=re.I)
-    t = re.sub(r"\s*[–—-]*\s*s\d+e\d+.*", "", t, flags=re.I)
-    t = re.sub(r"\s+", " ", t).strip(" -–—:·")
-    return t or raw_title or "Без названия"
-
-def build_tv_history_payload(raw_history=None) -> list:
-    """Group watched history by URL so each series/movie appears once with its latest state and watched_episodes map."""
-    hist = raw_history if raw_history is not None else load_history()
-    by_url = {}
-    ordered_urls = []
-    for h in hist:
-        u = h.get("url")
-        if not u:
-            continue
-        if u not in by_url:
-            ordered_urls.append(u)
-            by_url[u] = {
-                "primary": dict(h),
-                "watched_episodes": {},
-                "thumb": h.get("thumb", ""),
-            }
-        group = by_url[u]
-        if not group["thumb"] and h.get("thumb"):
-            group["thumb"] = h.get("thumb")
-        ep = h.get("episode")
-        if ep and ep not in group["watched_episodes"]:
-            ep_pos = float(h.get("position") or 0)
-            ep_dur = float(h.get("duration") or 0)
-            ep_pct = min(100, max(0, int(round(ep_pos * 100.0 / ep_dur)))) if ep_dur > 0 else 0
-            ep_done = bool(h.get("completed") or (ep_dur > 60 and ep_pos >= ep_dur * 0.90))
-            group["watched_episodes"][ep] = {
-                "position": ep_pos,
-                "duration": ep_dur,
-                "progress_pct": ep_pct,
-                "completed": ep_done,
-                "timestamp": int(h.get("timestamp") or 0),
-            }
-    items = []
-    for u in ordered_urls:
-        group = by_url[u]
-        p = group["primary"]
-        pos = float(p.get("position") or 0)
-        dur = float(p.get("duration") or 0)
-        pct = min(100, max(0, int(round(pos * 100.0 / dur)))) if dur > 0 else 0
-        completed = bool(p.get("completed") or (dur > 60 and pos >= dur * 0.90))
-        raw_title = p.get("title") or u
-        is_series = bool(
-            p.get("episode")
-            or group["watched_episodes"]
-            or re.search(r"(\d+\s*сезон|\d+\s*серия|s\d+e\d+)", raw_title, re.I)
-        )
-        items.append({
-            "title": raw_title,
-            "series_title": clean_show_title(raw_title),
-            "url": u,
-            "episode": p.get("episode"),
-            "position": pos,
-            "duration": dur,
-            "progress_pct": pct,
-            "completed": completed,
-            "thumb": group["thumb"] or "",
-            "quality": p.get("quality") or "720p",
-            "speed": p.get("speed") or "1.0x",
-            "translation_id": p.get("translation_id"),
-            "translation_title": p.get("translation_title"),
-            "timestamp": int(p.get("timestamp") or 0),
-            "is_series": is_series,
-            "is_favorite": is_favorite(u),
-            "watched_episodes": group["watched_episodes"],
-        })
-    return items
-
-favorites_lock = threading.Lock()
-
-def load_favorites() -> list:
-    if os.path.exists(FAVORITES_FILE):
-        try:
-            with open(FAVORITES_FILE, "r") as f:
-                return json.load(f)
-        except Exception:
-            return []
-    return []
-
-def _save_favorites(favs):
-    try:
-        tmp = FAVORITES_FILE + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(favs, f, indent=2, ensure_ascii=False)
-        os.replace(tmp, FAVORITES_FILE)
-    except Exception:
-        pass
-
-def is_favorite(url: str) -> bool:
-    if not url:
-        return False
-    favs = load_favorites()
-    return any(f.get("url") == url for f in favs)
-
-def toggle_favorite(url: str, title: str = None, thumb: str = None) -> bool:
-    if not url:
-        return False
-    with favorites_lock:
-        favs = load_favorites()
-        exists = next((f for f in favs if f.get("url") == url), None)
-        if exists:
-            favs = [f for f in favs if f.get("url") != url]
-            _save_favorites(favs)
-            return False
-        hist = load_history()
-        matching_h = next((h for h in hist if h.get("url") == url), None)
-        resolved_title = title or (matching_h.get("title") if matching_h else url)
-        resolved_thumb = thumb or (matching_h.get("thumb") if matching_h else "")
-        entry = {
-            "url": url,
-            "title": resolved_title,
-            "series_title": clean_show_title(resolved_title),
-            "thumb": resolved_thumb,
-            "timestamp": int(time.time()),
-        }
-        favs.insert(0, entry)
-        _save_favorites(favs)
-        if not resolved_thumb:
-            threading.Thread(target=fetch_thumb, args=(url,), daemon=True).start()
-        return True
-
-def build_tv_favorites_payload() -> list:
-    """Build list of favorites enriched with latest watched state from history."""
-    favs = load_favorites()
-    if not favs:
-        return []
-    hist_items = build_tv_history_payload()
-    hist_by_url = {h["url"]: h for h in hist_items}
-    out = []
-    for f in favs:
-        u = f.get("url")
-        if not u:
-            continue
-        h = hist_by_url.get(u)
-        raw_title = f.get("title") or (h.get("title") if h else u)
-        item = {
-            "url": u,
-            "title": raw_title,
-            "series_title": f.get("series_title") or clean_show_title(raw_title),
-            "thumb": f.get("thumb") or (h.get("thumb") if h else ""),
-            "timestamp": int(f.get("timestamp") or 0),
-            "is_favorite": True,
-            "is_series": bool(h.get("is_series")) if h else bool(re.search(r"(\d+\s*сезон|\d+\s*серия|s\d+e\d+)", raw_title, re.I)),
-            "episode": h.get("episode") if h else None,
-            "position": h.get("position", 0.0) if h else 0.0,
-            "duration": h.get("duration", 0.0) if h else 0.0,
-            "progress_pct": h.get("progress_pct", 0) if h else 0,
-            "completed": h.get("completed", False) if h else False,
-            "quality": h.get("quality", "720p") if h else "720p",
-            "speed": h.get("speed", "1.0x") if h else "1.0x",
-            "translation_id": h.get("translation_id") if h else None,
-            "translation_title": h.get("translation_title") if h else None,
-            "watched_episodes": h.get("watched_episodes", {}) if h else {},
-        }
-        out.append(item)
-    return out
-
-def delete_history(url=None, episode=None):
-    with history_lock:
-        hist = [] if url is None else [h for h in load_history() if not _same(h, url, episode)]
-        _save_history(hist)
-
-def fetch_thumb(url):
-    """Best-effort og:image lookup or local thumbnail extraction so history entries get a picture."""
-    if is_local_file(url):
-        p = resolve_local_path(url)
-        if p:
-            thumb = get_or_generate_local_thumb(p)
-            if thumb:
-                update_history(url, thumb=thumb)
-        return
-    if not url.startswith("http"):
-        return
-    kp_m = re.search(r'(?:kp[=/]|movie/)(\d{3,8})', url)
-    if kp_m:
-        update_history(url, thumb=f"https://st.kp.yandex.net/images/film_iphone/iphone360_{kp_m.group(1)}.jpg")
-        return
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=6) as r:
-            page = r.read(400000).decode("utf-8", errors="ignore")
-        m = (re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)', page)
-             or re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']', page)
-             or re.search(r'<img[^>]+src=["\'](/uploads/posts/[^"\']+)["\']', page))
-        if m:
-            img = urllib.parse.urljoin(url, html.unescape(m.group(1)))
-            if img.startswith("http"):
-                update_history(url, thumb=img)
-    except Exception:
-        pass
-
-def shift_episode_url(url, delta):
-    """Guess a neighbouring episode URL from common patterns (…/3-episode, …/episode-3)."""
-    for pat in (r'(\d+)(-episode)', r'(episode[-_/=]?)(\d+)', r'(\d+)(-seriya)'):
-        m = re.search(pat, url)
-        if m:
-            g = m.groups()
-            num_i = 0 if g[0].isdigit() else 1
-            n = int(g[num_i]) + delta
-            if n < 1:
-                return None
-            repl = (str(n) + g[1]) if num_i == 0 else (g[0] + str(n))
-            return url[:m.start()] + repl + url[m.end():]
-    return None
-
-def next_episode_url(url):
-    return shift_episode_url(url, 1)
-
-def prev_episode_url(url):
-    return shift_episode_url(url, -1)
-
-# ---------------- Errors ----------------
-_phase_t0 = {}
-
-def phase(session_id, name):
-    """Log how long each step of a cast took (visible in `journalctl --user -u tv-caster`)."""
-    t0 = _phase_t0.setdefault(session_id, time.time())
-    print(f"[cast {session_id % 100000}] {name} +{time.time() - t0:.1f}s", flush=True)
-
-def nice_title(title, url):
-    """yt-dlp names direct playlists 'index'; show the site instead."""
-    if (title or "").strip().lower() in ("", "index", "master", "playlist", "video", "stream", "manifest"):
-        return f"Видео ({urllib.parse.urlparse(url).hostname})"
-    return title
-
-def friendly_error(e):
-    """Map low-level exceptions to a short message plus a hint on what to do."""
-    s = str(e)
-    low = s.lower()
-    if isinstance(e, urllib.error.HTTPError):
-        if e.code in (401, 403):
-            return ("Источник отказал в доступе (%d)" % e.code, "Ссылка могла устареть или нужна авторизация. Откройте её в браузере и скопируйте заново.")
-        if e.code == 404:
-            return ("Видео не найдено (404)", "Проверьте ссылку: страница удалена или адрес изменился.")
-        if e.code == 429:
-            return ("Источник просит подождать (429)", "Слишком много запросов. Повторите через минуту.")
-        return ("Источник ответил ошибкой %d" % e.code, "Повторите попытку позже.")
-    if isinstance(e, (subprocess.TimeoutExpired, socket.timeout, TimeoutError)) or "timed out" in low:
-        return ("Источник отвечает слишком медленно", "Повторите или выберите меньшее качество.")
-    if "could not locate stream metadata" in low or "kinogo extraction failed" in low:
-        return ("Не удалось получить видео со страницы", "Если страница открывается в браузере, сайт мог поменять вёрстку и нужно обновить экстрактор.")
-    if "vk" in low and ("hls" in low or "video id" in low or "playlist" in low):
-        return ("VK-видео недоступно", "Оно закрыто, удалено или ссылка неполная.")
-    if "not in player" in low:
-        return ("Этого названия нет в плеере", "Попробуйте другое название или найдите сериал на другом сайте.")
-    if "cloudflare" in low:
-        return ("Сайт закрыт защитой от ботов", "Откройте страницу в браузере, найдите плеер (адрес вида api.nextembed.ws/embed/movie/…) и вставьте его ссылку сюда.")
-    if "voice-over unavailable" in low:
-        return ("Этой озвучки нет для выбранной серии", "Выберите другую озвучку (например, LostFilm) и запустите снова.")
-    if "no ts segments" in low:
-        return ("Плейлист видео пустой", "Источник не отдал сегменты. Попробуйте другое качество или озвучку.")
-    if "ffmpeg" in low:
-        return ("Не удалось подготовить видео для ТВ", "Формат не поддерживается. Попробуйте другое качество.")
-    if ("yt-dlp" in low or "generic" in low) and ("404" in low or "403" in low or "denied" in low):
-        return ("Сайт не отдал страницу серверу", "Возможно, там проверка «я не робот». Откройте страницу в браузере, найдите в DevTools → Network ссылку .m3u8 или .mp4 и вставьте её сюда.")
-    if "yt-dlp" in low or "unsupported url" in low:
-        return ("Не получилось найти видео по ссылке", "Сайт не поддерживается или видео закрыто.")
-    if isinstance(e, (urllib.error.URLError, ConnectionError, OSError)):
-        return ("Нет соединения с источником", "Проверьте интернет и повторите.")
-    return ("Ошибка: " + s[:200], "Нажмите «Повторить». Если повторяется, посмотрите журнал: journalctl --user -u tv-caster.")
-
-def set_error(session_id, e):
-    msg, hint = friendly_error(e) if isinstance(e, BaseException) else (str(e), "")
-    print("Error:", e)
-    if session_id == current_session_id:
-        app_state.update(status="error", status_text=msg, last_error=msg, error_hint=hint)
-
-def sec_to_hms(sec):
-    sec = max(0, int(sec))
-    return "%02d:%02d:%02d" % (sec // 3600, (sec % 3600) // 60, sec % 60)
-
-def hms_to_sec(t):
-    try:
-        parts = [int(float(x)) for x in t.split(":")]
-    except Exception:
-        return 0
-    if len(parts) == 3:
-        return parts[0] * 3600 + parts[1] * 60 + parts[2]
-    if len(parts) == 2:
-        return parts[0] * 60 + parts[1]
-    return 0
-
-# DLNA SOAP Helpers
-def soap_call(service, action, body_xml):
-    with tv_lock:
-        ctl = TV["controls"].get(service)
-    if not ctl:
-        return f"TV has no {service} control"
-    soap = f'''<?xml version="1.0" encoding="utf-8"?>
-<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-  <s:Body>
-    <u:{action} xmlns:u="{ctl["type"]}">
-      {body_xml}
-    </u:{action}>
-  </s:Body>
-</s:Envelope>'''
-    headers = {
-        'Content-Type': 'text/xml; charset="utf-8"',
-        'SOAPAction': f'"{ctl["type"]}#{action}"'
-    }
-    req = urllib.request.Request(ctl["url"], data=soap.encode('utf-8'), headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=5) as r:
-            TV["online"] = True
-            return r.read().decode('utf-8', errors='ignore')
-    except urllib.error.HTTPError as e:
-        TV["online"] = True  # the TV answered, it just rejected this action
-        return str(e)
-    except Exception as e:
-        _note_tv_failure()
-        return str(e)
-
-tv_player_state = {
-    "stream_url": "",
-    "title": "No media playing",
-    "session_id": 0,
-    "state": "STOPPED",       # PLAYING, PAUSED_PLAYBACK, STOPPED
-    "position": 0.0,          # seconds
-    "duration": 0.0,          # seconds
-    "volume": 80,
-    "last_report_at": 0.0,
-    "command_seq": 0,
-    "last_command": {"seq": 0, "type": "none", "target": None},
-    "use_custom_player": True,
-}
-_inspect_cache = {}
-_tv_event_cond = threading.Condition()
-
-def _issue_tv_command(cmd_type, target=None):
-    with _tv_event_cond:
-        seq = tv_player_state["command_seq"] + 1
-        tv_player_state["command_seq"] = seq
-        tv_player_state["last_command"] = {
-            "seq": seq,
-            "type": cmd_type,
-            "target": target,
-            "ts": time.time(),
-        }
-        _tv_event_cond.notify_all()
-
-def _notify_tv_listeners():
-    with _tv_event_cond:
-        _tv_event_cond.notify_all()
-
-_last_adb_launch_ts = 0.0
-_adb_host = {}
-_adb_launch_lock = threading.Lock()
-
-def adb_launch_tv_player(force=False):
-    """If adb is installed and connected to TV['ip'], wake screen and bring TV Caster Player to foreground."""
-    global _last_adb_launch_ts
-    with _adb_launch_lock:
-        now = time.time()
-        if not force and (now - _last_adb_launch_ts) < 8.0:
-            return
-        _last_adb_launch_ts = now
-    adb_bin = shutil.which("adb") or os.path.expanduser("~/.local/bin/adb")
-    if not adb_bin or not os.path.exists(adb_bin):
-        return
-    server_url = f"http://{LOCAL_IP}:{SERVER_PORT}/tv"
-    try:
-        # the UPnP renderer (TV["ip"]) is not always the box that runs the player app: try the last working host, then both
-        target = None
-        for ip in dict.fromkeys(filter(None, [_adb_host.get("ip"), TV.get("ip"), TV_IP])):
-            try:
-                out = subprocess.run([adb_bin, "connect", f"{ip}:5555"], capture_output=True, text=True, timeout=3).stdout
-            except subprocess.TimeoutExpired:
-                continue
-            if "connected to" in out:
-                target = f"{ip}:5555"
-                _adb_host["ip"] = ip
-                break
-        if not target:
-            print("ADB launch error: no host answered on :5555", flush=True)
-            return
-        subprocess.run([adb_bin, "-s", target, "shell", "date", f"@{int(time.time())}"], capture_output=True, timeout=5)
-        subprocess.run([adb_bin, "-s", target, "shell", "input", "keyevent", "KEYCODE_WAKEUP"], capture_output=True, timeout=5)
-        subprocess.run(
-            [
-                adb_bin, "-s", target, "shell", "am", "start",
-                "-a", "android.intent.action.MAIN",
-                "-c", "android.intent.category.LEANBACK_LAUNCHER",
-                "-f", "0x10200000",
-                "-n", "com.tvcaster.player/.MainActivity",
-                "-e", "server_url", server_url,
-            ],
-            capture_output=True,
-            timeout=8,
-        )
-    except Exception as e:
-        print("ADB launch error:", e, flush=True)
-
-def tv_stop():
-    tv_player_state["state"] = "STOPPED"
-    _issue_tv_command("stop")
-    if not tv_player_state.get("use_custom_player", True):
-        return soap_call("AVTransport", "Stop", "<InstanceID>0</InstanceID>")
-    return "OK"
-
-def tv_play():
-    tv_player_state["state"] = "PLAYING"
-    _issue_tv_command("play")
-    if not tv_player_state.get("use_custom_player", True):
-        return soap_call("AVTransport", "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
-    return "OK"
-
-def tv_pause():
-    tv_player_state["state"] = "PAUSED_PLAYBACK"
-    _issue_tv_command("pause")
-    if not tv_player_state.get("use_custom_player", True):
-        return soap_call("AVTransport", "Pause", "<InstanceID>0</InstanceID>")
-    return "OK"
-
-def tv_seek(target_time): # HH:MM:SS or seconds
-    sec = hms_to_sec(target_time) if isinstance(target_time, str) and ":" in target_time else float(target_time or 0)
-    tv_player_state["position"] = max(0.0, float(sec))
-    _issue_tv_command("seek", target=tv_player_state["position"])
-    if not tv_player_state.get("use_custom_player", True):
-        hms = target_time if isinstance(target_time, str) and ":" in target_time else sec_to_hms(int(sec))
-        return soap_call("AVTransport", "Seek", f"<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>{hms}</Target>")
-    return "OK"
-
-def _adb_volume_steps(steps):
-    """Native player has no volume API and Android 7 has no `media volume`: press the volume keys on the box."""
-    adb_bin = shutil.which("adb") or os.path.expanduser("~/.local/bin/adb")
-    ip = _adb_host.get("ip") or TV.get("ip") or TV_IP
-    if not steps or not adb_bin or not ip:
-        return
-    key = "24" if steps > 0 else "25"  # KEYCODE_VOLUME_UP / DOWN
-    cmd = "input keyevent " + " ".join([key] * min(abs(steps), 15))
-    try:
-        subprocess.run([adb_bin, "-s", f"{ip}:5555", "shell", cmd], capture_output=True, timeout=15)
-    except Exception as e:
-        print(f"ADB volume error: {e}", flush=True)
-
-def tv_set_volume(vol):
-    vol = max(0, min(100, int(vol)))
-    old = tv_player_state.get("volume", 80)
-    tv_player_state["volume"] = vol
-    _issue_tv_command("volume", target=vol)
-    if tv_player_state.get("use_custom_player", True):
-        # shortcut: 15 system steps tracked from our last value, drifts if the TV remote is used; upgrade = AndroidBridge.setVolume
-        threading.Thread(target=_adb_volume_steps, args=(round(vol * 15 / 100) - round(old * 15 / 100),), daemon=True).start()
-    if not tv_player_state.get("use_custom_player", True):
-        return soap_call("RenderingControl", "SetVolume", f"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{vol}</DesiredVolume>")
-    return "OK"
-
-def tv_get_volume():
-    if tv_player_state.get("use_custom_player", True):
-        return int(tv_player_state.get("volume", 80))
-    res = soap_call("RenderingControl", "GetVolume", "<InstanceID>0</InstanceID><Channel>Master</Channel>")
-    m = re.search(r'<CurrentVolume>(\d+)</CurrentVolume>', res)
-    return int(m.group(1)) if m else 50
-
-def tv_cast_url(stream_url, title="Media Stream"):
-    with session_lock:
-        for sid, sinfo in list(active_sessions.items()):
-            if sid != current_session_id and sinfo.get("active"):
-                cancel_session(sinfo)
-    info = active_sessions.get(current_session_id) or {}
-    start_pos = float(info.get("start_at") or 0)
-    stream_offset = float(info.get("stream_offset") or 0)
-    tv_player_state["stream_url"] = stream_url
-    tv_player_state["title"] = title
-    tv_player_state["session_id"] = current_session_id
-    tv_player_state["state"] = "PLAYING"
-    tv_player_state["position"] = start_pos
-    tv_player_state["last_load_ts"] = time.time()
-    tv_player_state.pop("pending_seek", None)
-    _issue_tv_command("load", target={
-        "url": stream_url,
-        "title": title,
-        "session_id": current_session_id,
-        "start_at": start_pos,
-        "stream_offset": stream_offset,
-        "speed": (app_state.get("opts") or {}).get("speed", "1.0x"),
-    })
-    if tv_player_state.get("use_custom_player", True):
-        threading.Thread(target=adb_launch_tv_player, daemon=True).start()
-        return
-    tv_stop()
-    time.sleep(0.3)
-    if ".m3u8" in stream_url:
-        proto_mime = "application/vnd.apple.mpegurl"
-    elif ".mp4" in stream_url:
-        proto_mime = "video/mp4"
-    else:
-        proto_mime = "video/mp2t"
-    didl = f'''<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
-<item id="1" parentID="0" restricted="1">
-<dc:title>{html.escape(title)}</dc:title>
-<upnp:class>object.item.videoItem</upnp:class>
-<res protocolInfo="http-get:*:{proto_mime}:*">{html.escape(stream_url)}</res>
-</item>
-</DIDL-Lite>'''
-    body = f'''<InstanceID>0</InstanceID>
-<CurrentURI>{html.escape(stream_url)}</CurrentURI>
-<CurrentURIMetaData>{html.escape(didl)}</CurrentURIMetaData>'''
-    soap_call("AVTransport", "SetAVTransportURI", body)
-    time.sleep(0.4)
-    soap_call("AVTransport", "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
-
-def tv_get_position():
-    if tv_player_state.get("use_custom_player", True):
-        return {
-            "state": tv_player_state.get("state", "STOPPED"),
-            "rel_time": sec_to_hms(int(tv_player_state.get("position") or 0)),
-            "duration": sec_to_hms(int(tv_player_state.get("duration") or 0)),
-        }
-    res = soap_call("AVTransport", "GetPositionInfo", "<InstanceID>0</InstanceID>")
-    rel_m = re.search(r'<RelTime>([^<]+)</RelTime>', res)
-    dur_m = re.search(r'<TrackDuration>([^<]+)</TrackDuration>', res)
-    rel = rel_m.group(1) if rel_m else "00:00:00"
-    dur = dur_m.group(1) if dur_m else "00:00:00"
-
-    t_res = soap_call("AVTransport", "GetTransportInfo", "<InstanceID>0</InstanceID>")
-    state_m = re.search(r'<CurrentTransportState>([^<]+)</CurrentTransportState>', t_res)
-    state = state_m.group(1) if state_m else "STOPPED"
-    return {"state": state, "rel_time": rel, "duration": dur}
-
-# Stream extractors
-# ---------------- Local Video Support (Laptop) ----------------
-LOCAL_VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".webm", ".mov", ".ts", ".m4v", ".flv", ".wmv"}
-
-def resolve_local_path(p):
-    """Resolve relative or absolute local path or file:// URL on the laptop."""
-    if not p:
-        return None
-    p = str(p).strip()
-    if p.startswith("file://"):
-        p = urllib.parse.unquote(p[7:])
-    p = os.path.expanduser(p)
-    candidates = [
-        p,
-        os.path.join(os.path.expanduser("~"), p),
-        os.path.join(BASE_DIR, p),
-        os.path.join(os.getcwd(), p),
-    ]
-    for c in candidates:
-        if os.path.isfile(c):
-            return os.path.abspath(c)
-    return None
-
-def is_local_file(p):
-    """Check if path points to an existing file on the laptop."""
-    return resolve_local_path(p) is not None
-
-def probe_local_media(path):
-    """Probe duration in seconds and audio streams from a local media file."""
-    ff = get_ffmpeg()
-    cmd = [ff, "-hide_banner", "-i", path]
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="ignore")
-    out = p.stderr
-    dur = 0.0
-    m_dur = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", out)
-    if m_dur:
-        h, m, s = m_dur.groups()
-        dur = int(h) * 3600 + int(m) * 60 + float(s)
-    audio_tracks = []
-    for m in re.finditer(r"Stream #\d+:(\d+)(?:\(([^)]+)\))?:\s*Audio:\s*([^,\n]+)", out):
-        stream_idx, lang, codec = m.groups()
-        label = lang or f"Track {len(audio_tracks)+1}"
-        audio_tracks.append({
-            "index": len(audio_tracks),
-            "stream_index": int(stream_idx),
-            "lang": lang or "",
-            "label": label,
-            "codec": codec.strip(),
-        })
-    return dur, audio_tracks
-
-def get_or_generate_local_thumb(path, duration=0):
-    """Generate and cache a video thumbnail frame; returns local URL."""
-    if not path or not os.path.isfile(path):
-        return ""
-    try:
-        st = os.stat(path)
-        h = hashlib.md5(f"{path}_{st.st_mtime}_{st.st_size}".encode()).hexdigest()[:16]
-        thumb_name = f"thumb_{h}.jpg"
-        thumb_file = os.path.join(CACHE_DIR, thumb_name)
-        if not os.path.exists(thumb_file):
-            ss = min(15, max(1, int(duration * 0.1))) if duration > 0 else 5
-            cmd = [get_ffmpeg(), "-y", "-ss", str(ss), "-i", path, "-vframes", "1", "-vf", "scale=480:-1", "-q:v", "3", thumb_file]
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-        if os.path.exists(thumb_file):
-            return f"/api/thumb/{thumb_name}"
-    except Exception:
-        pass
-    return ""
-
-def search_local_videos(query):
-    """Search common user directories for video files matching query."""
-    q = (query or "").strip().lower()
-    if len(q) < 2:
-        return []
-    home = os.path.expanduser("~")
-    dirs_to_check = [
-        home,
-        os.path.join(home, "elga"),
-        os.path.join(home, "Videos"),
-        os.path.join(home, "Downloads"),
-        os.path.join(home, "Desktop"),
-        BASE_DIR,
-    ]
-    seen = set()
-    results = []
-    direct = resolve_local_path(query)
-    if direct and os.path.isfile(direct):
-        results.append({
-            "id": direct,
-            "title": os.path.basename(direct),
-            "year": None,
-            "type": "ноутбук",
-            "cast": direct,
-            "image": "",
-            "is_local": True,
-            "path": direct,
-        })
-        seen.add(direct)
-    for d in dirs_to_check:
-        if not os.path.isdir(d):
-            continue
-        try:
-            for entry in os.scandir(d):
-                if entry.is_file():
-                    ext = os.path.splitext(entry.name)[1].lower()
-                    if ext in LOCAL_VIDEO_EXTS and q in entry.name.lower():
-                        p = entry.path
-                        if p not in seen:
-                            seen.add(p)
-                            results.append({
-                                "id": p,
-                                "title": entry.name,
-                                "year": None,
-                                "type": "ноутбук",
-                                "cast": p,
-                                "image": "",
-                                "is_local": True,
-                                "path": p,
-                            })
-                elif entry.is_dir() and not entry.name.startswith("."):
-                    try:
-                        for sub in os.scandir(entry.path):
-                            if sub.is_file():
-                                ext = os.path.splitext(sub.name)[1].lower()
-                                if ext in LOCAL_VIDEO_EXTS and (q in sub.name.lower() or q in entry.name.lower()):
-                                    p = sub.path
-                                    if p not in seen:
-                                        seen.add(p)
-                                        results.append({
-                                            "id": p,
-                                            "title": sub.name,
-                                            "year": None,
-                                            "type": f"ноутбук ({entry.name})",
-                                            "cast": p,
-                                            "image": "",
-                                            "is_local": True,
-                                            "path": p,
-                                        })
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-        if len(results) >= 8:
-            break
-    return results[:8]
-
-def browse_local_dir(dir_path=None):
-    """List folders and video files for local file browsing."""
-    home = os.path.expanduser("~")
-    if not dir_path:
-        dir_path = home
-    else:
-        dir_path = os.path.expanduser(dir_path.strip())
-        if not os.path.isabs(dir_path):
-            dir_path = os.path.abspath(os.path.join(home, dir_path))
-    if not os.path.exists(dir_path) or not os.path.isdir(dir_path):
-        dir_path = home
-    dir_path = os.path.abspath(dir_path)
-    quick_locations = [
-        {"name": "Дом (~)", "path": home},
-        {"name": "elga", "path": os.path.join(home, "elga")},
-        {"name": "Видео", "path": os.path.join(home, "Videos")},
-        {"name": "Загрузки", "path": os.path.join(home, "Downloads")},
-        {"name": "tv-caster", "path": BASE_DIR},
-    ]
-    quick_locations = [q for q in quick_locations if os.path.isdir(q["path"])]
-    folders = []
-    files = []
-    try:
-        for entry in sorted(os.scandir(dir_path), key=lambda e: e.name.lower()):
-            if entry.name.startswith("."):
-                continue
-            if entry.is_dir():
-                folders.append({"name": entry.name, "path": entry.path})
-            elif entry.is_file():
-                ext = os.path.splitext(entry.name)[1].lower()
-                if ext in LOCAL_VIDEO_EXTS:
-                    try:
-                        sz = entry.stat().st_size
-                        sz_str = f"{sz / (1024*1024):.1f} MB" if sz < 1024*1024*1024 else f"{sz / (1024*1024*1024):.2f} GB"
-                    except Exception:
-                        sz_str = ""
-                    files.append({
-                        "name": entry.name,
-                        "path": entry.path,
-                        "size": sz_str,
-                        "ext": ext,
-                    })
-    except Exception:
-        pass
-    parent = os.path.dirname(dir_path) if dir_path != "/" else None
-    return {
-        "ok": True,
-        "current": dir_path,
-        "parent": parent,
-        "quick": quick_locations,
-        "folders": folders,
-        "files": files,
-    }
-
-def find_local_video_by_name(filename):
-    """Find a video file by name in common user folders."""
-    if not filename:
-        return None
-    name = os.path.basename(filename).strip().lower()
-    home = os.path.expanduser("~")
-    dirs = [
-        home,
-        os.path.join(home, "elga"),
-        os.path.join(home, "Videos"),
-        os.path.join(home, "Downloads"),
-        os.path.join(home, "Desktop"),
-        BASE_DIR,
-    ]
-    for d in dirs:
-        if not os.path.isdir(d):
-            continue
-        try:
-            for entry in os.scandir(d):
-                if entry.is_file() and entry.name.lower() == name:
-                    return os.path.abspath(entry.path)
-                elif entry.is_dir() and not entry.name.startswith("."):
-                    try:
-                        for sub in os.scandir(entry.path):
-                            if sub.is_file() and sub.name.lower() == name:
-                                return os.path.abspath(sub.path)
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-    return None
-
-def neighbor_local_video(path, delta):
-    """Return next or previous video file in the same folder."""
-    resolved = resolve_local_path(path)
-    if not resolved:
-        return None
-    d = os.path.dirname(resolved)
-    try:
-        entries = sorted([
-            os.path.join(d, e.name) for e in os.scandir(d)
-            if e.is_file() and os.path.splitext(e.name)[1].lower() in LOCAL_VIDEO_EXTS
-        ])
-        if resolved in entries:
-            idx = entries.index(resolved)
-            target_idx = idx + delta
-            if 0 <= target_idx < len(entries):
-                return entries[target_idx]
-    except Exception:
-        pass
-    return None
 
 def inspect_local_file(path):
     """Return inspect metadata for a local file."""
@@ -1284,7 +195,7 @@ def download_nextembed(session_id, title, master_url, track, quality="720p", spe
     headers = {"User-Agent": "Mozilla/5.0", "Referer": referer}
     errors = []
     try:
-        if session_id == current_session_id:
+        if session_id == state.current_session_id:
             app_state.update(status="downloading", stage="download", status_text="Загружаю видео", title=title, download_progress=0)
         master = curl_fetch(master_url, headers, max_time=15)
         variants, audios = parse_master(master, master_url)
@@ -1305,7 +216,7 @@ def download_nextembed(session_id, title, master_url, track, quality="720p", spe
             with lock:
                 done_n[0] += 1
                 got[0] += n
-                if session_id == current_session_id:
+                if session_id == state.current_session_id:
                     dur = max(time.time() - start_time, 0.1)
                     app_state["download_progress"] = min(99, int(done_n[0] * 100 / total))
                     app_state["download_speed"] = f"{got[0] / 1048576 / dur:.1f} MB/s"
@@ -1330,7 +241,7 @@ def download_nextembed(session_id, title, master_url, track, quality="720p", spe
             return
         phase(session_id, "segments downloaded")
 
-        if session_id == current_session_id:
+        if session_id == state.current_session_id:
             app_state.update(status="remuxing", stage="convert", status_text="Склеиваю видео и звук", download_progress=100)
         plain = speed in ("1.0x", "1.0", "1") and (not asegs or all(x["codec"] in SAFE_AUDIO for x in probe_streams(path=apath) if x["type"] == "Audio"))
         ff = get_ffmpeg()
@@ -1354,7 +265,7 @@ def download_nextembed(session_id, title, master_url, track, quality="720p", spe
                 return
             phase(session_id, "merged to ts")
             tv_cast_url(f"http://{LOCAL_IP}:{SERVER_PORT}/stream.ts?v={session_id}", title)
-            if session_id == current_session_id:
+            if session_id == state.current_session_id:
                 app_state.update(status="playing", stage="tv", status_text="Играет на ТВ")
             return
         src = os.path.join(CACHE_DIR, f"temp_{session_id}.mkv")
@@ -1658,30 +569,6 @@ def fix_audio_chunk(chunk):
         print("Audio fix error:", e)
     return chunk
 
-def run_tracked(cmd, procs, timeout):
-    """Run a subprocess that cancel_session() can kill; returns (returncode, stdout bytes)."""
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    procs.add(p)
-    try:
-        out, _ = p.communicate(timeout=timeout)
-        return p.returncode, out
-    except subprocess.TimeoutExpired:
-        p.kill()
-        p.communicate()
-        return -1, b""
-    finally:
-        procs.discard(p)
-
-def cancel_session(info):
-    """Stop a session and kill its running downloads at once, so they stop holding connections."""
-    info["cancel_event"].set()
-    info["active"] = False
-    for p in list(info.get("procs", ())):
-        try:
-            p.kill()
-        except OSError:
-            pass
-
 def download_and_stream_hls(session_id, title, hls_url, extra_headers=None, speed="1.0x", quality="720p"):
     global app_state
     session_info = active_sessions.get(session_id)
@@ -1741,7 +628,7 @@ def download_and_stream_hls(session_id, title, hls_url, extra_headers=None, spee
             session_info["active"] = False
             raise Exception("No TS segments found in playlist")
 
-        if session_id == current_session_id:
+        if session_id == state.current_session_id:
             app_state["status"] = "downloading"
             app_state["stage"] = "download"
             app_state["status_text"] = "Загружаю видео"
@@ -1824,7 +711,7 @@ def download_and_stream_hls(session_id, title, hls_url, extra_headers=None, spee
                     # As soon as we have 6 segments (~36 sec buffer), trigger TV playback!
                     if next_to_write == 6 and not cast_triggered and not cancel_event.is_set():
                         cast_triggered = True
-                        if session_id == current_session_id:
+                        if session_id == state.current_session_id:
                             app_state["status_text"] = "Играет на ТВ, догружаю"
                             app_state["stage"] = "tv"
                         tv_cast_url(local_stream_url, title)
@@ -1832,7 +719,7 @@ def download_and_stream_hls(session_id, title, hls_url, extra_headers=None, spee
                     dur = time.time() - start_time
                     spd = (total_bytes / (1024 * 1024)) / dur if dur > 0 else 0
                     pct = int((next_to_write / len(segments)) * 100)
-                    if session_id == current_session_id:
+                    if session_id == state.current_session_id:
                         app_state["download_progress"] = pct
                         app_state["download_speed"] = f"{spd:.1f} MB/s"
                         app_state["total_size"] = f"{total_bytes / (1024 * 1024):.1f} MB"
@@ -1846,7 +733,7 @@ def download_and_stream_hls(session_id, title, hls_url, extra_headers=None, spee
         if not cast_triggered:
             tv_cast_url(local_stream_url, title)
 
-        if session_id == current_session_id:
+        if session_id == state.current_session_id:
             app_state["status"] = "playing"
             app_state["stage"] = "tv"
             app_state["status_text"] = "Играет на ТВ"
@@ -1869,7 +756,7 @@ def download_and_stream_lsm(session_id, title, video_url, audio_url=None, is_liv
         req_headers = {"User-Agent": "Mozilla/5.0"}
         phase(session_id, "lsm streaming thread started")
 
-        if session_id == current_session_id:
+        if session_id == state.current_session_id:
             app_state["status"] = "downloading"
             app_state["stage"] = "download"
             app_state["status_text"] = "Подготовка потока LSM"
@@ -1982,14 +869,14 @@ def download_and_stream_lsm(session_id, title, video_url, audio_url=None, is_liv
 
                 if buffered_count >= 2 and not cast_triggered and not cancel_event.is_set():
                     cast_triggered = True
-                    if session_id == current_session_id:
+                    if session_id == state.current_session_id:
                         status_label = "Играет на ТВ (LSM Tiešraide)" if is_live_stream else "Играет на ТВ (LSM Replay)"
                         app_state.update(status="playing", stage="tv", status_text=status_label)
                     tv_cast_url(local_stream_url, title)
 
             if not cast_triggered and buffered_count > 0 and not cancel_event.is_set():
                 cast_triggered = True
-                if session_id == current_session_id:
+                if session_id == state.current_session_id:
                     status_label = "Играет на ТВ (LSM Tiešraide)" if is_live_stream else "Играет на ТВ (LSM Replay)"
                     app_state.update(status="playing", stage="tv", status_text=status_label)
                 tv_cast_url(local_stream_url, title)
@@ -2017,7 +904,7 @@ def download_and_stream_lsm(session_id, title, video_url, audio_url=None, is_liv
                             dur = time.time() - start_time
                             spd = (total_bytes / (1024 * 1024)) / dur if dur > 0 else 0
                             pct = int((len(processed_keys) / max(1, len(v_segs))) * 100)
-                            if session_id == current_session_id:
+                            if session_id == state.current_session_id:
                                 app_state["download_progress"] = pct
                                 app_state["download_speed"] = f"{spd:.1f} MB/s"
                                 app_state["total_size"] = f"{total_bytes / (1024 * 1024):.1f} MB"
@@ -2065,12 +952,12 @@ def download_and_stream_lsm(session_id, title, video_url, audio_url=None, is_liv
 
                 dur = time.time() - start_time
                 spd = (total_bytes / (1024 * 1024)) / dur if dur > 0 else 0
-                if session_id == current_session_id:
+                if session_id == state.current_session_id:
                     app_state["download_speed"] = f"{spd:.1f} MB/s"
                     app_state["total_size"] = f"{total_bytes / (1024 * 1024):.1f} MB"
 
         session_info["active"] = False
-        if session_id == current_session_id:
+        if session_id == state.current_session_id:
             app_state["status"] = "playing"
             app_state["stage"] = "tv"
             app_state["status_text"] = "Играет на ТВ"
@@ -2088,7 +975,7 @@ def remux_mp4(session_id, src_mp4, session_file, speed, audio_idx):
     tracks = [{"n": i, "lang": a_["lang"], "codec": a_["codec"]} for i, a_ in enumerate(audios)]
     if not (0 <= audio_idx < len(audios)):
         audio_idx = 0
-    if session_id == current_session_id:
+    if session_id == state.current_session_id:
         app_state["audio_tracks"] = tracks
         app_state["audio_index"] = audio_idx
 
@@ -2109,7 +996,7 @@ def remux_mp4(session_id, src_mp4, session_file, speed, audio_idx):
         timeout = 3600
     else:
         convert_audio = bool(audios) and audios[audio_idx]["codec"] not in SAFE_AUDIO
-        if convert_audio and session_id == current_session_id:
+        if convert_audio and session_id == state.current_session_id:
             app_state["status_text"] = f"Конвертирую звук {audios[audio_idx]['codec'].upper()} в AAC"
         cmd = [ff, "-y", "-i", src_mp4, "-map", "0:v:0"] + a_map + ["-c:v", "copy"]
         cmd += ["-c:a", "aac", "-ac", "2", "-b:a", "192k"] if convert_audio else ["-c:a", "copy"]
@@ -2124,14 +1011,14 @@ def remux_mp4(session_id, src_mp4, session_file, speed, audio_idx):
 
 def finish_mp4(session_id, title, src_mp4, speed, audio_idx):
     info = active_sessions[session_id]
-    if session_id == current_session_id:
+    if session_id == state.current_session_id:
         app_state.update(status="remuxing", stage="convert", status_text="Готовлю видео для ТВ", download_progress=100)
     remux_mp4(session_id, src_mp4, info["file"], speed, audio_idx)
     info["active"] = False
     if info["cancel_event"].is_set():
         return
     tv_cast_url(f"http://{LOCAL_IP}:{SERVER_PORT}/stream.ts?v={session_id}", title)
-    if session_id == current_session_id:
+    if session_id == state.current_session_id:
         app_state.update(status="playing", stage="tv", status_text="Играет на ТВ")
 
 DL_WORKERS = 8
@@ -2248,7 +1135,7 @@ def download_dash(session_id, title, urls, speed="1.0x", audio_idx=0):
     parts = [os.path.join(CACHE_DIR, f"temp_{session_id}.part{i}") for i in range(len(urls))]
     stop_monitor = threading.Event()
     try:
-        if session_id == current_session_id:
+        if session_id == state.current_session_id:
             app_state.update(status="downloading", stage="download", status_text="Загружаю видео", title=title, download_progress=0)
         sizes = [remote_size(u) if wants_parallel(u) else None for u in urls]
         expected = [sum(sz or 0 for sz in sizes)]
@@ -2263,7 +1150,7 @@ def download_dash(session_id, title, urls, speed="1.0x", audio_idx=0):
 
         def monitor():
             while not stop_monitor.wait(0.4):
-                if session_id != current_session_id:
+                if session_id != state.current_session_id:
                     continue
                 dur = max(time.time() - start_time, 0.1)
                 app_state["download_speed"] = f"{got[0] / 1048576 / dur:.1f} MB/s"
@@ -2281,7 +1168,7 @@ def download_dash(session_id, title, urls, speed="1.0x", audio_idx=0):
         if len(parts) == 1:
             src = parts[0]
         else:
-            if session_id == current_session_id:
+            if session_id == state.current_session_id:
                 app_state.update(status="remuxing", stage="convert", status_text="Склеиваю видео и звук", download_progress=100)
             src = os.path.join(CACHE_DIR, f"temp_{session_id}.mkv")
             cmd = [get_ffmpeg(), "-y", "-i", parts[0], "-i", parts[1], "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-f", "matroska", src]
@@ -2314,7 +1201,7 @@ def download_facebook(session_id, title, page_url, speed="1.0x", audio_idx=0, st
             os.remove(dest)
         except Exception:
             pass
-    if session_id == current_session_id:
+    if session_id == state.current_session_id:
         app_state.update(status="downloading", stage="download", status_text="Загружаю Facebook видео", title=title, download_progress=0)
     q_val = quality.replace("p", "") if quality else "720"
     fmt = f"bv*[height<={q_val}]+ba/b[height<={q_val}]/bv*+ba/b"
@@ -2330,7 +1217,7 @@ def download_facebook(session_id, title, page_url, speed="1.0x", audio_idx=0, st
             if not line:
                 break
             m = re.search(r'\[download\]\s+([\d\.]+)%', line)
-            if m and session_id == current_session_id:
+            if m and session_id == state.current_session_id:
                 try:
                     pct = int(float(m.group(1)))
                     app_state["download_progress"] = min(99, pct)
@@ -2525,9 +1412,9 @@ def stream_mp4_live(session_id, title, url, speed="1.0x", audio_idx=0, start_at=
     proc = proxy_httpd = None
     try:
         cache_entry = get_or_start_mp4_cache(url)
-        if session_id == current_session_id and not cache_entry["complete"]:
+        if session_id == state.current_session_id and not cache_entry["complete"]:
             app_state.update(status="downloading", stage="download", status_text="Загружаю видео", title=title, download_progress=0)
-        elif session_id == current_session_id:
+        elif session_id == state.current_session_id:
             app_state.update(title=title, download_progress=100)
 
         cache_entry["ready_event"].wait(timeout=15)
@@ -2543,7 +1430,7 @@ def stream_mp4_live(session_id, title, url, speed="1.0x", audio_idx=0, start_at=
 
         audios = [x for x in probe_streams(data=head) if x["type"] == "Audio"]
         probed_dur = probe_duration(data=head)
-        if probed_dur > 0 and session_id == current_session_id:
+        if probed_dur > 0 and session_id == state.current_session_id:
             tv_player_state["duration"] = probed_dur
         if not (0 <= audio_idx < len(audios)):
             audio_idx = 0
@@ -2646,7 +1533,7 @@ def stream_mp4_live(session_id, title, url, speed="1.0x", audio_idx=0, start_at=
             if cancel_event.is_set():
                 proc.kill()
                 return
-            if session_id == current_session_id:
+            if session_id == state.current_session_id:
                 if is_cached_locally or cache_entry["complete"]:
                     app_state["download_progress"] = 100
                     app_state["download_speed"] = "Локальный кэш"
@@ -2661,7 +1548,7 @@ def stream_mp4_live(session_id, title, url, speed="1.0x", audio_idx=0, start_at=
                         app_state["download_progress"] = min(99, int(dl_bytes * 100 / total))
             if not cast_triggered and os.path.exists(info["file"]) and os.path.getsize(info["file"]) >= start_threshold:
                 cast_triggered = True
-                if session_id == current_session_id:
+                if session_id == state.current_session_id:
                     app_state.update(
                         status="playing" if (is_cached_locally or cache_entry["complete"]) else "downloading",
                         stage="tv",
@@ -2682,7 +1569,7 @@ def stream_mp4_live(session_id, title, url, speed="1.0x", audio_idx=0, start_at=
         info["active"] = False
         if not cast_triggered:
             tv_cast_url(local_stream_url, title)
-        elif session_id == current_session_id and not tv_player_state.get("use_custom_player", True):
+        elif session_id == state.current_session_id and not tv_player_state.get("use_custom_player", True):
             pos = tv_get_position()
             if pos["state"] == "PLAYING":
                 at = hms_to_sec(pos["rel_time"])
@@ -2690,7 +1577,7 @@ def stream_mp4_live(session_id, title, url, speed="1.0x", audio_idx=0, start_at=
                 tv_cast_url(local_stream_url, title)
                 if at >= 10:
                     threading.Thread(target=resume_seek, args=(session_id, at + 2), daemon=True).start()
-        if session_id == current_session_id:
+        if session_id == state.current_session_id:
             app_state.update(status="playing", stage="tv", status_text="Играет на ТВ", download_progress=100)
             _notify_tv_listeners()
     except Exception as e:
@@ -2731,7 +1618,7 @@ def stream_dash_live(session_id, title, urls, duration=0.0, start_at=0, speed="1
     proxies = []
     cast = False
     try:
-        if session_id == current_session_id:
+        if session_id == state.current_session_id:
             app_state.update(status="downloading", stage="download", status_text="Запускаю поток", title=title, download_progress=0)
             if duration > 0:
                 tv_player_state["duration"] = float(duration)
@@ -2784,7 +1671,7 @@ def stream_dash_live(session_id, title, urls, duration=0.0, start_at=0, speed="1
                     last_log, last_size = now, size
             if not cast and os.path.exists(info["file"]) and os.path.getsize(info["file"]) >= LIVE_PREBUFFER:
                 cast = True
-                if session_id == current_session_id:
+                if session_id == state.current_session_id:
                     app_state.update(status="downloading", stage="tv", status_text="Играет на ТВ, догружаю")
                 tv_cast_url(local_url, title)
             time.sleep(0.2)
@@ -2796,7 +1683,7 @@ def stream_dash_live(session_id, title, urls, duration=0.0, start_at=0, speed="1
         info["active"] = False
         if not cast:
             tv_cast_url(local_url, title)
-        if session_id == current_session_id:
+        if session_id == state.current_session_id:
             app_state.update(status="playing", stage="tv", status_text="Играет на ТВ", download_progress=100)
             _notify_tv_listeners()
     except Exception as e:
@@ -2809,7 +1696,7 @@ def stream_dash_live(session_id, title, urls, duration=0.0, start_at=0, speed="1
         if on_drop and cast and not cancel_event.is_set() and len(_drop_times) < 3:
             _drop_times.append(now)
             print("live remux dropped mid-playback, restarting:", e, flush=True)
-            if session_id == current_session_id:
+            if session_id == state.current_session_id:
                 app_state.update(status="downloading", stage="download", status_text="Связь прервалась, перезапускаю…")
                 _notify_tv_listeners()
             on_drop()
@@ -2858,7 +1745,7 @@ def stream_local_video(session_id, title, resolved_path, speed="1.0x", audio_idx
         probed_dur, audios = probe_local_media(resolved_path)
         if cancel_event.is_set():
             return
-        if probed_dur > 0 and session_id == current_session_id:
+        if probed_dur > 0 and session_id == state.current_session_id:
             tv_player_state["duration"] = probed_dur
 
         rate = 1.0
@@ -2958,7 +1845,7 @@ def stream_local_video(session_id, title, resolved_path, speed="1.0x", audio_idx
             cur_sz = os.path.getsize(info["file"]) if os.path.exists(info["file"]) else 0
             if not cast_triggered and cur_sz >= start_threshold:
                 cast_triggered = True
-                if session_id == current_session_id:
+                if session_id == state.current_session_id:
                     app_state.update(
                         status="playing",
                         stage="tv",
@@ -2979,7 +1866,7 @@ def stream_local_video(session_id, title, resolved_path, speed="1.0x", audio_idx
         info["active"] = False
         if not cast_triggered:
             cast_triggered = True
-            if session_id == current_session_id:
+            if session_id == state.current_session_id:
                 app_state.update(
                     status="playing",
                     stage="tv",
@@ -2988,7 +1875,7 @@ def stream_local_video(session_id, title, resolved_path, speed="1.0x", audio_idx
                     download_speed="Файл на ноутбуке",
                 )
             tv_cast_url(local_stream_url, title)
-        elif session_id == current_session_id:
+        elif session_id == state.current_session_id:
             app_state.update(
                 status="playing",
                 stage="tv",
@@ -3011,29 +1898,22 @@ def _prune_sessions():
     running = sorted(sid for sid, i in active_sessions.items() if i.get("active"))
     for sid in running[:-MAX_ACTIVE_SESSIONS]:
         cancel_session(active_sessions[sid])
-    finished = sorted(sid for sid, i in active_sessions.items() if not i.get("active") and sid != current_session_id)
+    finished = sorted(sid for sid, i in active_sessions.items() if not i.get("active") and sid != state.current_session_id)
     for sid in finished[:-KEEP_FINISHED_SESSIONS]:
         active_sessions.pop(sid, None)
         _direct_sessions.pop(sid, None)
 
-def _cache_put(cache, key, value, limit=200):
-    """dict cache with a size limit (oldest entry dropped first)."""
-    cache[key] = value
-    while len(cache) > limit:
-        cache.pop(next(iter(cache)))
-
 def new_session(keep_extra=(), seamless=False):
     """Cancel the running session and register a new one; returns (session_id, session_file)."""
-    global current_session_id
     with session_lock:
         prev_file = None
-        if current_session_id in active_sessions:
-            prev_info = active_sessions[current_session_id]
+        if state.current_session_id in active_sessions:
+            prev_info = active_sessions[state.current_session_id]
             prev_file = prev_info.get("file")
             if not seamless:
                 cancel_session(prev_info)
         session_id = int(time.time() * 1000)
-        current_session_id = session_id
+        state.current_session_id = session_id
         session_file = os.path.join(CACHE_DIR, f"stream_{session_id}.ts")
         active_sessions[session_id] = {
             "file": session_file,
@@ -3057,7 +1937,7 @@ def resume_seek(session_id, start_at):
     while time.time() < deadline:
         time.sleep(1.5)
         info = active_sessions.get(session_id)
-        if session_id != current_session_id or not info or info["cancel_event"].is_set() or info.get("resumed"):
+        if session_id != state.current_session_id or not info or info["cancel_event"].is_set() or info.get("resumed"):
             return
         if info.get("active"):
             continue
@@ -3066,8 +1946,6 @@ def resume_seek(session_id, start_at):
             tv_seek(sec_to_hms(start_at))
             info["resumed"] = True
             return
-
-_direct_sessions = {}
 
 def _b64_encode_url(u):
     return base64.urlsafe_b64encode(u.encode("utf-8")).decode("ascii").rstrip("=")
@@ -3115,7 +1993,7 @@ def recast_if_expired(sid):
     Re-extract and restart from the TV position, as a manual re-cast from history would. Once per session, and
     only after 5 min so a link that is dead from the start does not loop."""
     info = active_sessions.get(sid)
-    if sid != current_session_id or not info or info.get("recasting") or not info.get("recast"):
+    if sid != state.current_session_id or not info or info.get("recasting") or not info.get("recast"):
         return
     if time.time() - sid / 1000 < 300:
         return
@@ -3160,7 +2038,7 @@ def start_direct_stream(session_id, title, stream_url, headers=None, kind="mp4",
     else:
         local_proxy_url = f"http://{LOCAL_IP}:{SERVER_PORT}/direct/stream?v={session_id}"
 
-    if session_id == current_session_id:
+    if session_id == state.current_session_id:
         tv_player_state["duration"] = float(_direct_sessions.get(session_id, {}).get("duration") or 0.0)
         tv_player_state["position"] = float(start_at or 0)
         opts = dict(app_state.get("opts") or {})
@@ -3266,7 +2144,7 @@ def handle_cast_request(url, translation_id=None, quality="720p", speed="1.0x", 
             info["resumed"] = float(start_at or 0) < 10
             info["direct_stream"] = False
 
-            if session_id == current_session_id:
+            if session_id == state.current_session_id:
                 opts = dict(app_state.get("opts") or {})
                 if speed:
                     opts["speed"] = speed
@@ -3551,7 +2429,7 @@ def handle_cast_request(url, translation_id=None, quality="720p", speed="1.0x", 
 
 def switch_audio(index):
     """Re-mux the already downloaded MP4 or local file with another audio track and resume at the same position."""
-    info = active_sessions.get(current_session_id)
+    info = active_sessions.get(state.current_session_id)
     url = app_state.get("url")
     if is_local_file(url):
         pos = int(tv_player_state.get("position") or 0)
@@ -3588,79 +2466,6 @@ def switch_audio(index):
     threading.Thread(target=work, daemon=True).start()
     return True, ""
 
-QUEUE_FILE = os.path.join(BASE_DIR, "queue.json")
-queue_lock = threading.Lock()
-
-def load_queue() -> list:
-    try:
-        with open(QUEUE_FILE, "r") as f:
-            q = json.load(f)
-        return q if isinstance(q, list) else []
-    except Exception:
-        return []
-
-def _save_queue(q):
-    try:
-        tmp = QUEUE_FILE + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(q, f, indent=2, ensure_ascii=False)
-        os.replace(tmp, QUEUE_FILE)
-    except Exception:
-        pass
-
-def queue_add(items) -> list:
-    """Append items (dicts with at least `url`) to the queue; returns the new queue."""
-    with queue_lock:
-        q = load_queue()
-        for it in items:
-            url = (it.get("url") or "").strip()
-            if not url:
-                continue
-            q.append({
-                "id": "%d%03d" % (int(time.time() * 1000), len(q)),
-                "url": url,
-                "title": it.get("title") or url,
-                "episode": it.get("episode") or None,
-                "translation_id": it.get("translation_id"),
-                "translation_title": it.get("translation_title") or None,
-                "quality": it.get("quality") or "720p",
-                "speed": it.get("speed") or "1.0x",
-            })
-        _save_queue(q)
-        return q
-
-def queue_remove(item_id) -> list:
-    with queue_lock:
-        q = [i for i in load_queue() if i.get("id") != item_id]
-        _save_queue(q)
-        return q
-
-def queue_move(item_id, delta) -> list:
-    with queue_lock:
-        q = load_queue()
-        idx = next((n for n, i in enumerate(q) if i.get("id") == item_id), None)
-        if idx is not None:
-            new = max(0, min(len(q) - 1, idx + delta))
-            q.insert(new, q.pop(idx))
-            _save_queue(q)
-        return q
-
-def queue_clear() -> list:
-    with queue_lock:
-        _save_queue([])
-    return []
-
-def queue_pop(item_id=None):
-    """Remove and return the first queue item (or the one with `item_id`)."""
-    with queue_lock:
-        q = load_queue()
-        idx = 0 if item_id is None else next((n for n, i in enumerate(q) if i.get("id") == item_id), None)
-        if idx is None or idx >= len(q):
-            return None
-        item = q.pop(idx)
-        _save_queue(q)
-        return item
-
 def cast_queue_item(item_id=None):
     """Start the first queued item (or the one with `item_id`) and drop it from the queue; returns (ok, error)."""
     item = queue_pop(item_id)
@@ -3692,7 +2497,7 @@ def tracker_loop():
     while True:
         time.sleep(4)
         try:
-            url, sid, episode = app_state["url"], current_session_id, app_state.get("episode")
+            url, sid, episode = app_state["url"], state.current_session_id, app_state.get("episode")
             if not url or app_state["status"] not in ("playing", "downloading"):
                 continue
             if seen["sid"] != sid:
@@ -3736,8 +2541,8 @@ STATIC_DIR = os.path.join(BASE_DIR, "static")
 def build_tv_state_payload():
     url = normalize_url(app_state.get("url") or "")
     cached = _inspect_cache.get(url) or {}
-    active_tv_sid = tv_player_state.get("session_id") or current_session_id
-    info = active_sessions.get(active_tv_sid) or active_sessions.get(current_session_id) or {}
+    active_tv_sid = tv_player_state.get("session_id") or state.current_session_id
+    info = active_sessions.get(active_tv_sid) or active_sessions.get(state.current_session_id) or {}
     stream_url = tv_player_state.get("stream_url") or ""
     is_direct = bool(info.get("direct_stream"))
     direct_kind = info.get("direct_kind") or "mp4"
@@ -3961,9 +2766,9 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
             elif now_state == "PLAYING" and prev_state == "PAUSED_PLAYBACK":
                 # resumed after a long pause: the direct link's token is likely dead, get a fresh one right away
                 if time.time() - tv_player_state.pop("paused_at", time.time()) > LONG_PAUSE_RECAST:
-                    if (active_sessions.get(current_session_id) or {}).get("direct_stream") and \
-                            not (_direct_sessions.get(current_session_id) or {}).get("local_file"):
-                        recast_if_expired(current_session_id)
+                    if (active_sessions.get(state.current_session_id) or {}).get("direct_stream") and \
+                            not (_direct_sessions.get(state.current_session_id) or {}).get("local_file"):
+                        recast_if_expired(state.current_session_id)
             if "duration" in data and data["duration"] is not None and 0 < float(data["duration"]) < 43200:
                 tv_player_state["duration"] = max(0.0, float(data["duration"]))
             if "volume" in data and data["volume"] is not None:
@@ -3971,7 +2776,7 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
             tv_player_state["last_report_at"] = time.time()
             ps = tv_player_state.get("pending_seek")
             if ps:
-                if ps["sid"] != current_session_id or time.time() - ps["ts"] > 90:
+                if ps["sid"] != state.current_session_id or time.time() - ps["ts"] > 90:
                     tv_player_state.pop("pending_seek", None)
                 elif tv_player_state["state"] == "PLAYING" and float(tv_player_state.get("duration") or 0) > 0:
                     tv_player_state.pop("pending_seek", None)
@@ -4000,7 +2805,7 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
             if action == "set_speed":
                 spd = data.get("speed", "1.0x")
                 opts["speed"] = spd
-                info = active_sessions.get(current_session_id) or {}
+                info = active_sessions.get(state.current_session_id) or {}
                 if not url or info.get("direct_stream"):
                     _issue_tv_command("speed", target=spd)
                     self.send_json({"ok": True, "speed": spd})
@@ -4040,14 +2845,14 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
                 target_sec = hms_to_sec(target_raw) if isinstance(target_raw, str) and ":" in target_raw else int(float(target_raw or 0))
                 target_sec = max(0, target_sec)
                 from_tv = bool(data.get("from_tv"))
-                info = active_sessions.get(current_session_id) or {}
+                info = active_sessions.get(state.current_session_id) or {}
                 spd = opts.get("speed", "1.0x")
                 stream_offset = float(info.get("stream_offset") or 0)
                 if info.get("direct_stream"):
                     tv_seek(target_sec)
                     # The TV may still be loading and drop the command: repeat it from /api/tv/report once it plays
                     if time.time() - float(tv_player_state.get("last_load_ts") or 0) < 25 or float(tv_player_state.get("duration") or 0) <= 0:
-                        tv_player_state["pending_seek"] = {"target": target_sec, "sid": current_session_id, "ts": time.time()}
+                        tv_player_state["pending_seek"] = {"target": target_sec, "sid": state.current_session_id, "ts": time.time()}
                 elif url:
                     app_state.update(status="preparing", stage="extract", status_text="Перематываю…", download_progress=0)
                     _notify_tv_listeners()
@@ -4074,8 +2879,8 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json({"ok": True, "volume": tv_player_state.get("volume")})
             elif action == "stop":
                 with session_lock:
-                    if current_session_id in active_sessions:
-                        cancel_session(active_sessions[current_session_id])
+                    if state.current_session_id in active_sessions:
+                        cancel_session(active_sessions[state.current_session_id])
                 tv_stop()
                 app_state["status"] = "idle"
                 app_state["status_text"] = "Остановлено"
@@ -4276,8 +3081,8 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
                 tv_pause()
             elif action == "stop":
                 with session_lock:
-                    if current_session_id in active_sessions:
-                        cancel_session(active_sessions[current_session_id])
+                    if state.current_session_id in active_sessions:
+                        cancel_session(active_sessions[state.current_session_id])
                 tv_stop()
                 app_state["status"] = "idle"
                 app_state["status_text"] = "Остановлено"
@@ -4305,7 +3110,7 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
         tv_pos = tv_get_position()
         vol = tv_get_volume()
         status = app_state["status"]
-        info = active_sessions.get(current_session_id) or {}
+        info = active_sessions.get(state.current_session_id) or {}
         progress = app_state["download_progress"]
         eta = None
         if status == "downloading" and progress >= 3 and app_state["started_at"]:
@@ -4366,9 +3171,9 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         v_param = query.get("v", [None])[0]
         try:
-            req_session_id = int(v_param) if v_param else current_session_id
+            req_session_id = int(v_param) if v_param else state.current_session_id
         except Exception:
-            req_session_id = current_session_id
+            req_session_id = state.current_session_id
 
         session_info = active_sessions.get(req_session_id)
         target_file = session_info["file"] if (session_info and os.path.exists(session_info["file"])) else CURRENT_FILE
@@ -4546,9 +3351,9 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
         v_param = query.get("v", [None])[0]
         seek_sec = float(query.get("t", ["0"])[0] or 0)
         try:
-            req_session_id = int(v_param) if v_param else current_session_id
+            req_session_id = int(v_param) if v_param else state.current_session_id
         except Exception:
-            req_session_id = current_session_id
+            req_session_id = state.current_session_id
 
         session_info = active_sessions.get(req_session_id)
         target_file = session_info["file"] if (session_info and os.path.exists(session_info["file"])) else CURRENT_FILE
@@ -4640,8 +3445,8 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
         try:
             sid = int(sid_raw)
         except Exception:
-            sid = current_session_id
-        lsm_data = _lsm_sessions.get(sid) or _lsm_sessions.get(current_session_id)
+            sid = state.current_session_id
+        lsm_data = _lsm_sessions.get(sid) or _lsm_sessions.get(state.current_session_id)
         if not lsm_data:
             self.send_error(404, "LSM stream session not found")
             return
@@ -4662,10 +3467,10 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
         v_raw = query.get("v", [None])[0]
         u_b64 = query.get("u", [None])[0]
         try:
-            sid = int(v_raw) if v_raw else current_session_id
+            sid = int(v_raw) if v_raw else state.current_session_id
         except Exception:
-            sid = current_session_id
-        ds = _direct_sessions.get(sid) or _direct_sessions.get(current_session_id)
+            sid = state.current_session_id
+        ds = _direct_sessions.get(sid) or _direct_sessions.get(state.current_session_id)
         if ds and ds.get("local_file"):
             return self.serve_local_stream(send_body=True)
         if not ds and not u_b64:
@@ -4690,7 +3495,7 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
                 if tot_dur > 0:
                     if ds:
                         ds["duration"] = tot_dur
-                    if sid == current_session_id:
+                    if sid == state.current_session_id:
                         tv_player_state["duration"] = tot_dur
             except Exception:
                 pass
@@ -4708,10 +3513,10 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
         v_raw = query.get("v", [None])[0]
         u_b64 = query.get("u", [None])[0]
         try:
-            sid = int(v_raw) if v_raw else current_session_id
+            sid = int(v_raw) if v_raw else state.current_session_id
         except Exception:
-            sid = current_session_id
-        ds = _direct_sessions.get(sid) or _direct_sessions.get(current_session_id)
+            sid = state.current_session_id
+        ds = _direct_sessions.get(sid) or _direct_sessions.get(state.current_session_id)
         if not ds and not u_b64:
             self.send_error(404, "Direct DASH session not found")
             return
@@ -4745,10 +3550,10 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
         u_b64 = query.get("u", [None])[0]
         p_raw = query.get("p", [None])[0]
         try:
-            sid = int(v_raw) if v_raw else current_session_id
+            sid = int(v_raw) if v_raw else state.current_session_id
         except Exception:
-            sid = current_session_id
-        ds = _direct_sessions.get(sid) or _direct_sessions.get(current_session_id)
+            sid = state.current_session_id
+        ds = _direct_sessions.get(sid) or _direct_sessions.get(state.current_session_id)
         if ds and ds.get("local_file"):
             return self.serve_local_stream(send_body=True)
         if not ds and not u_b64:
@@ -4849,18 +3654,18 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
         v_raw = query.get("v", [None])[0]
         p_raw = query.get("p", [None])[0]
         try:
-            sid = int(v_raw) if v_raw else current_session_id
+            sid = int(v_raw) if v_raw else state.current_session_id
         except Exception:
-            sid = current_session_id
+            sid = state.current_session_id
 
         local_path = None
         if p_raw:
             local_path = resolve_local_path(p_raw)
         if not local_path:
-            ds = _direct_sessions.get(sid) or _direct_sessions.get(current_session_id) or {}
+            ds = _direct_sessions.get(sid) or _direct_sessions.get(state.current_session_id) or {}
             local_path = ds.get("local_file")
         if not local_path:
-            sinfo = active_sessions.get(sid) or active_sessions.get(current_session_id) or {}
+            sinfo = active_sessions.get(sid) or active_sessions.get(state.current_session_id) or {}
             local_path = sinfo.get("local_file")
 
         if not local_path or not os.path.isfile(local_path):

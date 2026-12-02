@@ -4,7 +4,7 @@ import server
 
 
 def test_queue_flow(tmp_path, monkeypatch):
-    monkeypatch.setattr(server, "QUEUE_FILE", str(tmp_path / "queue.json"))
+    monkeypatch.setattr(server.history, "QUEUE_FILE", str(tmp_path / "queue.json"))
     started = []
     monkeypatch.setattr(server, "handle_cast_request", lambda **kw: started.append(kw))
 

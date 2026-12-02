@@ -36,21 +36,21 @@ def test_expired_cinemar_link_is_refreshed():
 
 def test_expired_direct_link_recasts_once_from_tv_position():
     calls = []
-    old = server.current_session_id
+    old = server.state.current_session_id
     sid = int((server.time.time() - 3600) * 1000)  # cast an hour ago, then paused
     server.active_sessions[sid] = {"recast": lambda: calls.append(1)}
-    server.current_session_id = sid
+    server.state.current_session_id = sid
     try:
         server.recast_if_expired(sid)
         server.recast_if_expired(sid)  # the TV retries: still one re-cast
         assert calls == [1]
         fresh = int(server.time.time() * 1000)  # link dead right away: no re-cast loop
         server.active_sessions[fresh] = {"recast": lambda: calls.append(2)}
-        server.current_session_id = fresh
+        server.state.current_session_id = fresh
         server.recast_if_expired(fresh)
         assert calls == [1]
     finally:
-        server.current_session_id = old
+        server.state.current_session_id = old
         server.active_sessions.pop(sid, None)
         server.active_sessions.pop(fresh, None)
 
@@ -68,8 +68,8 @@ def test_resume_after_long_pause_recasts_right_away():
 
     sid = 123
     calls = []
-    old = server.current_session_id
-    server.current_session_id = sid
+    old = server.state.current_session_id
+    server.state.current_session_id = sid
     server.active_sessions[sid] = {"direct_stream": True}
     try:
         with mock.patch.object(server, "recast_if_expired", calls.append), \
@@ -85,5 +85,5 @@ def test_resume_after_long_pause_recasts_right_away():
             assert calls == [sid]
     finally:
         httpd.shutdown(); httpd.server_close()
-        server.current_session_id = old
+        server.state.current_session_id = old
         server.active_sessions.pop(sid, None)

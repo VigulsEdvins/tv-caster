@@ -173,13 +173,13 @@ class TestDirectStreamMode(unittest.TestCase):
         status, res = self._post("/api/tv/action", {"action": "set_speed", "speed": "1.5x"})
         self.assertEqual(status, 200)
         self.assertTrue(res.get("ok"))
-        self.assertEqual(server.current_session_id, sid)
+        self.assertEqual(server.state.current_session_id, sid)
         self.assertEqual(server.tv_player_state["last_command"]["type"], "speed")
 
         status, res = self._post("/api/tv/action", {"action": "seek", "target": 300, "from_tv": True})
         self.assertEqual(status, 200)
         self.assertTrue(res.get("ok"))
-        self.assertEqual(server.current_session_id, sid)
+        self.assertEqual(server.state.current_session_id, sid)
         self.assertEqual(server.tv_player_state["position"], 300.0)
 
     @netfix.offline

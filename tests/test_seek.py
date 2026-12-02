@@ -31,7 +31,7 @@ class TestPendingSeek(unittest.TestCase):
             return json.loads(r.read().decode())
 
     def setUp(self):
-        self.sid = server.current_session_id = 424242
+        self.sid = server.state.current_session_id = 424242
         server.active_sessions[self.sid] = {"direct_stream": True, "cancel_event": threading.Event()}
         server.tv_player_state.update(last_load_ts=time.time(), duration=0.0, state="PLAYING", position=0.0)
         server.tv_player_state.pop("pending_seek", None)
@@ -67,7 +67,7 @@ class TestPendingSeek(unittest.TestCase):
 
     def test_pending_dropped_for_other_session(self):
         self._post("/api/tv/action", {"action": "seek", "target": 3000})
-        server.current_session_id = 999
+        server.state.current_session_id = 999
         self._post("/api/tv/report", {"state": "PLAYING", "position": 1.0, "duration": 7200})
         self.assertEqual(self.seeks, [3000.0])
         self.assertNotIn("pending_seek", server.tv_player_state)
