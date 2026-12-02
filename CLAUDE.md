@@ -43,7 +43,18 @@ tools/build_apk.sh              # собрать static/tv-caster-player.apk
 ## Карта кода
 
 ```
-server.py                 ~4650 строк: состояние, сессии, склейка потоков, HTTP-обработчик, ТВ-управление
+server.py                 ~60 строк: точка входа; переэкспортирует все имена caster/* (server.X) и запускает сервер
+caster/                   код сервера; модули импортируют только модули выше по списку (без циклов)
+  state.py                пути, app_state, active_sessions, current_session_id, settings, tv_player_state,
+                          _direct_sessions, phase/set_error, sec_to_hms, cancel_session, run_tracked
+  local_media.py          файлы с ноутбука: resolve_local_path, поиск, browse_local_dir, probe_local_media, миниатюры
+  history.py              history.json, favorites.json, queue.json (хранение) и данные для ТВ из них
+  tv.py                   поиск ТВ (SSDP/DLNA, ADB-порт), adb_launch_tv_player, tv_play/pause/seek/stop/cast_url
+  links.py                normalize_url, search_titles, series_episodes, neighbor_episode, kinogo_*, inspect_url
+  streaming.py            склейка и загрузка: stream_dash_live, stream_nextembed_live, download_*, range-прокси
+  casting.py              new_session, start_direct_stream, recast_if_expired, handle_cast_request, очередь,
+                          tracker_loop (автопереход), build_tv_state_payload
+  http_handler.py         TVCasterHandler (весь HTTP API), check_environment, ThreadedServer
 extractors/               «чистые» извлекатели ссылок, только stdlib (+ друг на друга и на net/tools)
   net.py                  urlopen_fast, fetch_page, DNS-обход через DoH (socket.getaddrinfo патчится при импорте),
                           curl_fetch, curl_fetch_bytes, resolve_redirects, DL_HEADERS
@@ -67,9 +78,12 @@ media_cache/              временные файлы потоков (stream_<
 docs/ANDROID_TV_GUIDE.md  установка приложения и кнопки пульта
 ```
 
-`server.py` импортирует всё нужное из `extractors/` и держит эти имена в своём пространстве (`server.ytdlp_streams`,
-`server.nextembed_structure`, ...). Общие изменяемые объекты (`_ytdlp_cache`, `_lsm_sessions`, `_kinogo_url_cache`) —
-один и тот же объект в обоих модулях: **никогда не переприсваивать, только мутировать**.
+Модули `caster/` импортируют имена друг у друга и у `extractors/` (`from caster.state import app_state`), а `server.py`
+держит все эти имена в своём пространстве (`server.handle_cast_request`, `server.ytdlp_streams`, ...). Общие изменяемые
+объекты (`app_state`, `active_sessions`, `_ytdlp_cache`, `_kinogo_url_cache`, ...) — один и тот же объект во всех модулях:
+**никогда не переприсваивать, только мутировать**. Единственное переприсваиваемое — `current_session_id`: он есть только
+в `caster.state`, читать и писать как `state.current_session_id` (в тестах `server.state.current_session_id`).
+Локальная переменная `state` в функции закрывает модуль — `tests/test_modules.py` это ловит.
 
 ## Как идёт каст (handle_cast_request)
 
@@ -172,6 +186,9 @@ POST: `/api/inspect` (структура: сезоны, серии, озвучк
 - **Подменять имя там, где его ищет код**: после выноса в `extractors/` функция использует свой `fetch_page`/`curl_fetch`,
   поэтому патчить нужно `extractors.nextembed.fetch_page`, `extractors.rezka.fetch_page`, `extractors.kinogo.curl_fetch` и т.д.,
   а не `server.fetch_page`. Проверять запуском без сети (команда выше): иначе тест «проходит» через интернет.
+  То же для `caster/`: `server.X` — лишь копия имени. Подменять в модуле, который вызывает: `server.casting.start_direct_stream`,
+  `server.http_handler.handle_cast_request`, `server.links.extract_kinogo`, `server.streaming._PROXY_CHUNK` и т.д.
+- `tests/conftest.py` подменяет пути history/favorites/queue на временные: тесты больше не пишут в настоящие файлы.
 - Живая проверка на ТВ: `curl -X POST localhost:8080/api/cast -d '{"url":...}'`, затем `/api/status` и скриншот ТВ.
 
 ## Подводные камни (выучено на практике)
@@ -201,5 +218,5 @@ POST: `/api/inspect` (структура: сезоны, серии, озвучк
 - Показ плашки «Перематываю…» на самом ТВ (в браузере на `/tv` работает; на ТВ быстрые снимки её не поймали).
 - Озвучка по слуху: проверяется по файлу и названию, а не на слух.
 - Автообновление токена LiveBall не делалось (не нужно: токен 4 ч, матч короче).
-- Идеи на потом: список идущих матчей LiveBall, прогрев следующей серии, дальнейший вынос из `server.py`
-  (оставшееся — сессии, склейка, HTTP-обработчик, локальные файлы, `inspect_url`, `normalize_url`).
+- Идеи на потом: список идущих матчей LiveBall. Прогрев следующей серии не нужен: ссылка kinogo извлекается за ~1 с.
+- Перемотка, отправленная, пока прямой поток ещё грузится (статус уже «playing», длительность 0), ТВ игнорирует.
