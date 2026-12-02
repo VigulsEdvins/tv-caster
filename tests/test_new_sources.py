@@ -374,6 +374,37 @@ class TestSessionLimits(unittest.TestCase):
         self.assertEqual(list(c), [2, 3, 4])
 
 
+class TestDnsCache(unittest.TestCase):
+    def setUp(self):
+        from extractors import net
+        self.net = net
+        net.DNS_CACHE.clear()
+        self.addCleanup(net.DNS_CACHE.clear)
+
+    @staticmethod
+    def _doh(ip):
+        return FakeResp(json.dumps({"Answer": [{"type": 1, "data": ip}]}).encode())
+
+    def test_cached_ip_expires(self):
+        with mock.patch.object(self.net.urllib.request, "urlopen", side_effect=[self._doh("1.1.1.1"), self._doh("2.2.2.2")]):
+            with mock.patch.object(self.net.time, "time", return_value=1000):
+                self.assertEqual(self.net.get_clean_ip("a.example"), "1.1.1.1")
+                self.assertEqual(self.net.get_clean_ip("a.example"), "1.1.1.1")  # still cached
+            with mock.patch.object(self.net.time, "time", return_value=1000 + self.net.DNS_TTL + 1):
+                self.assertEqual(self.net.get_clean_ip("a.example"), "2.2.2.2")  # looked up again
+
+    def test_curl_fetch_retries_with_a_fresh_ip_after_an_empty_answer(self):
+        resolves = []
+
+        def fake_run(cmd, *a, **kw):
+            resolves.append(next(c for c in cmd if c.startswith("a.example:")))
+            return mock.Mock(stdout="" if len(resolves) == 1 else "<html>ok</html>", returncode=0)
+        with mock.patch.object(self.net.urllib.request, "urlopen", side_effect=[self._doh("1.1.1.1"), self._doh("2.2.2.2")]), \
+                mock.patch.object(self.net.subprocess, "run", fake_run), mock.patch.object(self.net.time, "sleep"):
+            self.assertEqual(self.net.curl_fetch("https://a.example/x"), "<html>ok</html>")
+        self.assertEqual(resolves, ["a.example:443:1.1.1.1", "a.example:443:2.2.2.2"])
+
+
 class TestCache(unittest.TestCase):
     def test_size_cap_drops_oldest(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(server, "CACHE_DIR", d), mock.patch.object(server, "CACHE_MAX_BYTES", 150):

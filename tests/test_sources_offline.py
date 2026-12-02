@@ -1,9 +1,11 @@
 """Source parsers against saved page copies (tests/fixtures/pages.json): no network, so a site redesign cannot break the suite.
 To refresh a fixture, re-fetch the page and replace the entry (big pages are trimmed to the part the code reads)."""
+import io
 import json
 import os
 import sys
 import unittest
+import urllib.parse
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -34,6 +36,25 @@ class OfflineSources(unittest.TestCase):
         info = server.inspect_url("https://api.nextembed.ws/embed/imdb/tt0903747")
         self.assertEqual((info["kind"], info["title"]), ("series", "Во все тяжкие"))
         self.assertEqual([len(s["episodes"]) for s in info["seasons"]], [3, 3])
+
+    def test_dead_kinogo_player_falls_back_to_kinogram_by_slug_title(self):
+        url = "https://kinogo2026.com/26547-golodnye-igry-i-vspyhnet-plamja.html"
+        server._kinogo_url_cache[url] = "https://cinemar.cc/embed/dead"
+        asked = []
+
+        class Resp(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+
+        def fake_open(req, **kw):
+            asked.append(urllib.parse.unquote(req.full_url.split("title=")[1]))
+            return Resp(b'{"url": "https://api.kinogram.best/embed/movie/278"}')
+
+        with mock.patch.object(kinogo, "curl_fetch", lambda *a, **k: "502 Bad Gateway"), \
+             mock.patch.object(kinogo, "urlopen_fast", fake_open):
+            self.assertEqual(kinogo.kinogo_fallback_url(url), "https://api.kinogram.best/embed/movie/278")
+        self.assertEqual(asked, ["голодные игры и вспыхнет пламя"])
+        self.assertNotIn(url, server._kinogo_url_cache)
 
     def test_kinogo_page_resolves_to_nextembed_movie(self):
         url = "https://kinogo2026.com/12206--sokrovische-nacii.html"

@@ -39,13 +39,15 @@ def fetch_page(url, timeout=15):
         return data.decode("utf-8", errors="ignore")
 
 
-DNS_CACHE = {}
+DNS_CACHE = {}  # hostname -> (ip, time resolved)
+DNS_TTL = 600  # CDNs rotate addresses; a forever-cached IP made curl fail for days after the server had been up a while
 
 def get_clean_ip(hostname):
     if not hostname:
         return None
-    if hostname in DNS_CACHE:
-        return DNS_CACHE[hostname]
+    hit = DNS_CACHE.get(hostname)
+    if hit and time.time() - hit[1] < DNS_TTL:
+        return hit[0]
     try:
         req = urllib.request.Request(
             f"https://dns.google/resolve?name={hostname}&type=A",
@@ -56,7 +58,7 @@ def get_clean_ip(hostname):
             for a in data.get("Answer", []):
                 if a.get("type") == 1:
                     ip = a.get("data")
-                    DNS_CACHE[hostname] = ip
+                    DNS_CACHE[hostname] = (ip, time.time())
                     return ip
     except Exception as e:
         print("DoH error for", hostname, e)
@@ -93,6 +95,9 @@ def curl_fetch(url, headers=None, head_only=False, max_time=15):
         p = subprocess.run(cmd, capture_output=True, text=True)
         if p.stdout:
             return p.stdout
+        if ip:  # the pinned address may be stale: look it up again for the retry
+            DNS_CACHE.pop(parsed.hostname, None)
+            ip = get_clean_ip(parsed.hostname)
         time.sleep(0.3)
     return ""
 
@@ -114,6 +119,9 @@ def curl_fetch_bytes(url, headers=None, max_time=15):
                 return p.stdout
         except Exception:
             pass
+        if ip:
+            DNS_CACHE.pop(parsed.hostname, None)
+            ip = get_clean_ip(parsed.hostname)
         time.sleep(0.2)
     return b""
 

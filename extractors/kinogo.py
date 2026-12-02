@@ -25,6 +25,14 @@ _kinogo_url_cache = {
 }
 
 _kinogo_url_lock = threading.Lock()
+_kinogo_title_cache = {}  # kinogo page URL -> film title (the cinemar player has none)
+
+
+def kinogo_page_title(page):
+    """'Голодные игры: И вспыхнет пламя (2013) смотреть онлайн бесплатно...' -> 'Голодные игры: И вспыхнет пламя (2013)'."""
+    m = re.search(r"<title>(.*?)</title>", page or "", re.S)
+    t = html.unescape(m.group(1)) if m else ""
+    return re.sub(r"\s*(смотреть онлайн|Смотреть|онлайн|kinogo|Kinogo).*$", "", t, flags=re.S).strip()
 
 def resolve_kinogo_url(url):
     """Resolve a kinogo URL to its underlying embed player (NextEmbed / Kinogram / Cinemar)."""
@@ -38,6 +46,8 @@ def resolve_kinogo_url(url):
     try:
         page = curl_fetch(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}, max_time=6)
         if page and "Just a moment" not in page and "Mazliet uzgaidiet" not in page and "cloudflare" not in page.lower():
+            if kinogo_page_title(page):
+                _kinogo_title_cache[url] = kinogo_page_title(page)
             m = re.search(r'(?:data-src|src)=["\x27](https?://[^"\x27]*(?:nextembed|kinogram|synchroncode)\.[^"\x27]+)["\x27]', page)
             if m:
                 resolved = html.unescape(m.group(1))
@@ -71,6 +81,16 @@ def resolve_kinogo_url(url):
         if len(parts[i]) > 3 and len(parts[i+1]) > 3:
             candidates.append(f"{parts[i]} {parts[i+1]}")
 
+    resolved = _kinogram_by_title(candidates)
+    if resolved:
+        with _kinogo_url_lock:
+            _kinogo_url_cache[url] = resolved
+        return resolved
+    return url
+
+
+def _kinogram_by_title(candidates):
+    """First kinogram embed URL found for any of the titles, else None."""
     for cand in candidates:
         try:
             link_api = f"https://api.kinogram.best/autochange/info/link?title={urllib.parse.quote(cand)}"
@@ -78,14 +98,51 @@ def resolve_kinogo_url(url):
             with urlopen_fast(req, connect_timeout=3, read_timeout=4) as r:
                 data = json.loads(r.read().decode("utf-8", errors="ignore"))
                 if data.get("url"):
-                    resolved = data["url"]
-                    with _kinogo_url_lock:
-                        _kinogo_url_cache[url] = resolved
-                    return resolved
+                    return data["url"]
         except Exception:
             pass
+    return None
 
-    return url
+
+_TRANSLIT = [("shh", "щ"), ("sch", "щ"), ("zh", "ж"), ("ch", "ч"), ("sh", "ш"), ("kh", "х"), ("ts", "ц"),
+             ("ja", "я"), ("ya", "я"), ("ju", "ю"), ("yu", "ю"), ("jo", "ё"), ("yo", "ё"), ("je", "э")]
+_TRANSLIT_1 = dict(zip("abvgdezijklmnoprstufhcy'", "абвгдезийклмнопрстуфхцыь"))
+
+
+def slug_to_russian(slug):
+    """Undo kinogo's transliteration of a page slug: 'golodnye-igry-i-vspyhnet-plamja' -> 'голодные игры и вспыхнет пламя'.
+    shortcut: lossy (ь/ъ, й/ы guesses), good enough for a fuzzy title search."""
+    words = []
+    for w in slug.lower().split("-"):
+        out, i = "", 0
+        while i < len(w):
+            for lat, cyr in _TRANSLIT:
+                if w.startswith(lat, i):
+                    out, i = out + cyr, i + len(lat)
+                    break
+            else:
+                out, i = out + _TRANSLIT_1.get(w[i], w[i]), i + 1
+        words.append(out)
+    return " ".join(words)
+
+
+def kinogo_fallback_url(url):
+    """The kinogo page's own player is dead (cinemar 404, site down): find the same film on kinogram by title."""
+    with _kinogo_url_lock:
+        _kinogo_url_cache.pop(url, None)  # never reuse the dead player link
+    candidates = []
+    try:
+        page = curl_fetch(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}, max_time=6) or ""
+        t = re.sub(r"\s*\(\d{4}\)$", "", kinogo_page_title(page))  # the title search does not want the year
+        if t:
+            candidates.append(t)
+    except Exception:
+        pass
+    slug = re.sub(r"(-kinogo(-\d+)?)?\.html$", "", url.split("?")[0].rstrip("/").split("/")[-1])
+    slug = re.sub(r"^\d+-", "", slug)
+    if slug:
+        candidates.append(slug_to_russian(slug))
+    return _kinogram_by_title(candidates)
 
 _kinozed_url_cache = {}
 

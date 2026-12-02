@@ -13,6 +13,7 @@ import socket
 import socketserver
 import struct
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -27,7 +28,7 @@ from extractors.facebook import _fb_cache, _fb_cache_lock, is_facebook, extract_
 from extractors.vk import extract_vk
 from extractors.lsm import _lsm_sessions, is_replay_lsm, extract_replay_lsm, select_lsm_video_url, select_lsm_audio_url, generate_lsm_master_playlist
 from extractors.nextembed import is_nextembed, _ep_num, nextembed_data, nextembed_structure, nextembed_resolve, parse_master, media_segments
-from extractors.kinogo import extract_kinogo, IMDB_RE, _kinogo_url_cache, _kinogo_url_lock, resolve_kinogo_url, _kinozed_url_cache, _kinozed_url_lock, resolve_kinozed_url, is_blocked_site, is_kinogo
+from extractors.kinogo import extract_kinogo, IMDB_RE, _kinogo_url_cache, _kinogo_url_lock, resolve_kinogo_url, kinogo_fallback_url, _kinogo_title_cache, _kinozed_url_cache, _kinozed_url_lock, resolve_kinozed_url, is_blocked_site, is_kinogo
 from extractors.net import urlopen_fast, fetch_page
 from extractors.rezka import REZKA_URL_RE, is_rezka, rezka_episode_id, rezka_target_url, rezka_structure, extract_rezka
 from extractors.mover import is_mover, extract_mover
@@ -780,10 +781,27 @@ def tv_seek(target_time): # HH:MM:SS or seconds
         return soap_call("AVTransport", "Seek", f"<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>{hms}</Target>")
     return "OK"
 
+def _adb_volume_steps(steps):
+    """Native player has no volume API and Android 7 has no `media volume`: press the volume keys on the box."""
+    adb_bin = shutil.which("adb") or os.path.expanduser("~/.local/bin/adb")
+    ip = _adb_host.get("ip") or TV.get("ip") or TV_IP
+    if not steps or not adb_bin or not ip:
+        return
+    key = "24" if steps > 0 else "25"  # KEYCODE_VOLUME_UP / DOWN
+    cmd = "input keyevent " + " ".join([key] * min(abs(steps), 15))
+    try:
+        subprocess.run([adb_bin, "-s", f"{ip}:5555", "shell", cmd], capture_output=True, timeout=15)
+    except Exception as e:
+        print(f"ADB volume error: {e}", flush=True)
+
 def tv_set_volume(vol):
     vol = max(0, min(100, int(vol)))
+    old = tv_player_state.get("volume", 80)
     tv_player_state["volume"] = vol
     _issue_tv_command("volume", target=vol)
+    if tv_player_state.get("use_custom_player", True):
+        # shortcut: 15 system steps tracked from our last value, drifts if the TV remote is used; upgrade = AndroidBridge.setVolume
+        threading.Thread(target=_adb_volume_steps, args=(round(vol * 15 / 100) - round(old * 15 / 100),), daemon=True).start()
     if not tv_player_state.get("use_custom_player", True):
         return soap_call("RenderingControl", "SetVolume", f"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{vol}</DesiredVolume>")
     return "OK"
@@ -1388,10 +1406,34 @@ def neighbor_episode(url, episode, delta):
     target = shift_episode_url(url, delta)
     return (target, None) if target else None
 
+def kinogo_extract_fresh(page_url, url, **kw):
+    """extract_kinogo(url); if the cached cinemar link expired (it carries a token), re-read the kinogo page once
+    for a fresh link. Returns (url actually used, data)."""
+    try:
+        return url, extract_kinogo(url, **kw)
+    except Exception:
+        if "kinogo" not in page_url:
+            raise
+        with _kinogo_url_lock:
+            _kinogo_url_cache.pop(page_url, None)
+        fresh = resolve_kinogo_url(page_url)
+        if fresh in (url, page_url) or not is_kinogo(fresh):
+            raise
+        return fresh, extract_kinogo(fresh, **kw)
+
+
+def kinogo_title(page_url, title):
+    """The cinemar player has no title ('Kinogo Media ...'): use the kinogo page's."""
+    if title.startswith("Kinogo Media") and _kinogo_title_cache.get(page_url):
+        return _kinogo_title_cache[page_url] + title[len("Kinogo Media"):]
+    return title
+
+
 def inspect_url(url):
     local_path = resolve_local_path(url)
     if local_path:
         return inspect_local_file(local_path)
+    page_url = url
     url = normalize_url(url)
     if is_blocked_site(url):
         raise Exception("cloudflare: page is behind a bot check")
@@ -1409,12 +1451,12 @@ def inspect_url(url):
         res = {"ok": True, "title": data["title"], "kind": "series", "seasons": data["seasons"],
                "translations": data["translations"], "qualities": data["qualities"], "speeds": speeds, "thumb": data["thumb"]}
     elif "kinogo" in url or "cinemar.cc" in url:
-        data = extract_kinogo(url, mode="info")
+        url, data = kinogo_extract_fresh(page_url, url, mode="info")
         if data.get("kind") == "series":
             series_episodes(url, info=data)
         res = {
             "ok": True,
-            "title": data.get("title", "Kinogo Media"),
+            "title": kinogo_title(page_url, data.get("title", "Kinogo Media")),
             "kind": data.get("kind", "movie"),
             "seasons": data.get("seasons", []),
             "translations": data.get("translations", []),
@@ -1510,7 +1552,7 @@ def inspect_url(url):
         }
     _cache_put(_inspect_cache, url, res)
     hist_items = build_tv_history_payload()
-    matched_hist = next((it for it in hist_items if it.get("url") == url), None)
+    matched_hist = next((it for it in hist_items if it.get("url") in (url, page_url)), None)
     if matched_hist:
         res["last_watched"] = {
             "episode": matched_hist.get("episode"),
@@ -2318,32 +2360,66 @@ def moov_in_head(head):
         pos += size
     return False
 
-def _start_range_proxy(target_url, cancel_event, on_bytes):
-    """Run an ephemeral localhost HTTP proxy that forwards Range requests over HTTPS via urllib."""
+_PROXY_CHUNK = 8 * 1024 * 1024
+
+
+def _start_range_proxy(target_url, cancel_event, on_bytes, headers=None):
+    """Run an ephemeral localhost HTTP proxy that serves target_url with Range support.
+    Upstream is read in 8 MB Range chunks: googlevideo throttles one long request to about playback speed
+    (measured 0.1 MB/s) while short ranged ones come at full speed (12-16 MB/s)."""
     class RangeProxyHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_GET(self):
             hdrs = dict(DL_HEADERS)
-            if "Range" in self.headers:
-                hdrs["Range"] = self.headers["Range"]
-            try:
-                req = urllib.request.Request(target_url, headers=hdrs)
-                with urlopen_fast(req) as r:
-                    self.send_response(r.status)
-                    for k in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
-                        if r.headers.get(k):
-                            self.send_header(k, r.headers.get(k))
-                    self.end_headers()
-                    while not cancel_event.is_set():
-                        buf = r.read(256 * 1024)
-                        if not buf:
-                            break
-                        self.wfile.write(buf)
-                        on_bytes(len(buf))
-            except Exception:
-                pass
+            hdrs.update(headers or {})
+            m = re.match(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
+            pos = start = int(m.group(1)) if m else 0
+            end = int(m.group(2)) if m and m.group(2) else None  # inclusive
+            sent_head, failures = False, 0
+            while not cancel_event.is_set() and (end is None or pos <= end) and failures < 3:
+                stop = pos + _PROXY_CHUNK - 1 if end is None else min(end, pos + _PROXY_CHUNK - 1)
+                req = urllib.request.Request(target_url, headers={**hdrs, "Range": f"bytes={pos}-{stop}"})
+                got = 0
+                try:
+                    with urlopen_fast(req) as r:
+                        if not sent_head:
+                            total = re.search(r"/(\d+)", r.headers.get("Content-Range") or "")
+                            if r.status != 206 or not total:  # no range support upstream: pass the body through
+                                self.send_response(r.status)
+                                for k in ("Content-Type", "Content-Length"):
+                                    if r.headers.get(k):
+                                        self.send_header(k, r.headers.get(k))
+                                self.end_headers()
+                                end = -1  # stop after this body
+                            else:
+                                total = int(total.group(1))
+                                end = total - 1 if end is None else min(end, total - 1)
+                                self.send_response(206 if m else 200)
+                                if m:
+                                    self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                                self.send_header("Content-Length", str(end - start + 1))
+                                self.send_header("Content-Type", r.headers.get("Content-Type") or "application/octet-stream")
+                                self.send_header("Accept-Ranges", "bytes")
+                                self.end_headers()
+                            sent_head = True
+                        while not cancel_event.is_set():
+                            buf = r.read(256 * 1024)
+                            if not buf:
+                                break
+                            self.wfile.write(buf)
+                            on_bytes(len(buf))
+                            got += len(buf)
+                except (BrokenPipeError, ConnectionResetError):
+                    return  # ffmpeg closed the connection (seek or exit)
+                except Exception:
+                    if not sent_head:
+                        return
+                pos += got
+                failures = 0 if got else failures + 1  # a broken chunk is re-asked from where it stopped
+                if end == -1:
+                    return
 
     httpd = socketserver.ThreadingTCPServer(("127.0.0.1", 0), RangeProxyHandler)
     httpd.daemon_threads = True
@@ -2677,13 +2753,13 @@ def stream_dash_live(session_id, title, urls, duration=0.0, start_at=0, speed="1
         cmd = [sys_ff if use_sys else get_ffmpeg(), "-y", "-nostdin", "-loglevel", "error"]
         hdr = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
         for u in urls[:2]:
-            if use_sys:
+            if use_sys and "googlevideo.com" not in u:
                 cmd += ["-user_agent", DL_HEADERS["User-Agent"], "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
                 if hdr:
                     cmd += ["-headers", hdr]
                 cmd += (["-ss", str(seek)] if seek else []) + ["-i", u]
             else:
-                httpd, purl = _start_range_proxy(u, cancel_event, lambda n: None)
+                httpd, purl = _start_range_proxy(u, cancel_event, lambda n: None, headers=headers)
                 proxies.append(httpd)
                 cmd += (["-ss", str(seek)] if seek else []) + ["-i", purl]
         if abs(rate - 1.0) > 0.02:
@@ -3032,6 +3108,21 @@ def rewrite_hls_playlist(m3u8_text, base_url, session_id):
             out_lines.append(f"/direct/stream?v={session_id}&u={enc}")
     return "\n".join(out_lines) + "\n"
 
+LONG_PAUSE_RECAST = 40 * 60  # seconds; cinemar tokens die after about an hour
+
+def recast_if_expired(sid):
+    """A direct link carries a token that dies (~1 h): after a long pause the TV gets errors once its buffer ends.
+    Re-extract and restart from the TV position, as a manual re-cast from history would. Once per session, and
+    only after 5 min so a link that is dead from the start does not loop."""
+    info = active_sessions.get(sid)
+    if sid != current_session_id or not info or info.get("recasting") or not info.get("recast"):
+        return
+    if time.time() - sid / 1000 < 300:
+        return
+    info["recasting"] = True
+    print(f"[cast {sid % 100000}] direct link expired, re-casting from {tv_player_state.get('position')}")
+    info["recast"]()
+
 def start_direct_stream(session_id, title, stream_url, headers=None, kind="mp4", speed="1.0x", start_at=0, quality="720p"):
     """Launch Direct Stream Mode without downloading to media_cache/ or spawning ffmpeg."""
     info = active_sessions.get(session_id)
@@ -3111,6 +3202,7 @@ def handle_cast_request(url, translation_id=None, quality="720p", speed="1.0x", 
         time.sleep(0.2)
         phase(session_id, "tv stopped")
 
+    page_url = url
     url = normalize_url(url)
     if not episode and is_rezka(url):
         episode = rezka_episode_id(url)
@@ -3142,6 +3234,9 @@ def handle_cast_request(url, translation_id=None, quality="720p", speed="1.0x", 
                         audio_idx=audio_idx, episode=episode, translation_title=translation_title, seamless=True),
             daemon=True,
         ).start()
+
+    if session_id in active_sessions:
+        active_sessions[session_id]["recast"] = recast_from_here
 
     def remember(title):
         had_thumb = any(h.get("url") == url and h.get("thumb") for h in load_history())
@@ -3228,10 +3323,25 @@ def handle_cast_request(url, translation_id=None, quality="720p", speed="1.0x", 
             else:
                 threading.Thread(target=download_and_stream_mp4, args=(session_id, title, stream_url, speed, audio_idx, start_at), daemon=True).start()
         elif "kinogo" in url or "cinemar.cc" in url:
-            data = extract_kinogo(url, translation_id=translation_id, quality=quality, mode="stream",
-                                  episode=episode, translation_title=translation_title)
+            try:
+                url, data = kinogo_extract_fresh(page_url, url, translation_id=translation_id, quality=quality, mode="stream",
+                                                 episode=episode, translation_title=translation_title)
+            except Exception as e:
+                if "kinogo" not in page_url:
+                    raise
+                # site down, film gone from its player, or the page switched player: same title elsewhere
+                fresh = resolve_kinogo_url(page_url)
+                alt = fresh if fresh not in (url, page_url) and not is_kinogo(fresh) else kinogo_fallback_url(page_url)
+                if not alt:
+                    raise
+                print(f"[cast {session_id % 100000}] kinogo player failed ({e}), same title on {alt}")
+                return handle_cast_request(alt, quality=quality, speed=speed, start_at=start_at, audio_idx=audio_idx,
+                                           episode=episode, seamless=seamless)
+            if "kinogo" in page_url:
+                url = page_url  # history and resume under the page: the cinemar link expires
+                app_state["url"] = url
             phase(session_id, "kinogo extracted")
-            title = data.get("title", "Kinogo Media")
+            title = kinogo_title(page_url, data.get("title", "Kinogo Media"))
             stream_url = data.get("stream_url")
             if speed and speed != "1.0x":
                 title += f" ({speed})"
@@ -3840,10 +3950,20 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": friendly_error(e)[0]})
 
         elif clean == "/api/tv/report":
+            prev_state = tv_player_state.get("state")
             if "state" in data and data["state"]:
                 tv_player_state["state"] = str(data["state"])
             if "position" in data and data["position"] is not None:
                 tv_player_state["position"] = max(0.0, float(data["position"]))
+            now_state = tv_player_state.get("state")
+            if now_state == "PAUSED_PLAYBACK" and prev_state != now_state:
+                tv_player_state["paused_at"] = time.time()
+            elif now_state == "PLAYING" and prev_state == "PAUSED_PLAYBACK":
+                # resumed after a long pause: the direct link's token is likely dead, get a fresh one right away
+                if time.time() - tv_player_state.pop("paused_at", time.time()) > LONG_PAUSE_RECAST:
+                    if (active_sessions.get(current_session_id) or {}).get("direct_stream") and \
+                            not (_direct_sessions.get(current_session_id) or {}).get("local_file"):
+                        recast_if_expired(current_session_id)
             if "duration" in data and data["duration"] is not None and 0 < float(data["duration"]) < 43200:
                 tv_player_state["duration"] = max(0.0, float(data["duration"]))
             if "volume" in data and data["volume"] is not None:
@@ -4560,6 +4680,7 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
         m3u8_text = curl_fetch(final_url, req_headers, max_time=10)
         if not m3u8_text or not m3u8_text.strip().startswith("#EXTM3U"):
             self.send_error(502, "Upstream HLS playlist invalid or empty")
+            recast_if_expired(sid)
             return
         rewritten = rewrite_hls_playlist(m3u8_text, final_url, sid)
         if "#EXTINF:" in m3u8_text:
@@ -4671,6 +4792,8 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
                 self.send_error(he.code, str(he.reason))
             except Exception:
                 pass
+            if he.code in (401, 403, 404, 410):
+                recast_if_expired(sid)
         except Exception:
             # Fallback to curl_fetch_bytes for TS segments if urllib fails on custom TLS/DNS
             if send_body and (".ts" in target_url or u_b64):
@@ -4829,6 +4952,12 @@ def check_environment():
 
 class ThreadedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        # the TV drops connections on every stream switch: harmless, and its tracebacks hide real errors
+        if isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
 
 if __name__ == "__main__":
     cleanup_cache(max_age=60 * 60)  # keep the last hour so a restart does not cut playback

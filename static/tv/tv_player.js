@@ -564,6 +564,8 @@
         playerSeekTo(Number(cmd.target || 0), false);
       } else if (cmd.type === "speed") {
         playerSetSpeed(cmd.target || "1.0x");
+      } else if (cmd.type === "volume") {
+        if (!hasNativeBridge) videoEl.volume = Math.max(0, Math.min(1, Number(cmd.target) / 100));
       } else if (cmd.type === "stop") {
         currentSessionId = 0;
         knownDuration = 0;
