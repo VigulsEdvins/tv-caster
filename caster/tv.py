@@ -321,7 +321,8 @@ def tv_cast_url(stream_url, title="Media Stream"):
     tv_player_state["state"] = "PLAYING"
     tv_player_state["position"] = start_pos
     tv_player_state["last_load_ts"] = time.time()
-    tv_player_state.pop("pending_seek", None)
+    if (tv_player_state.get("pending_seek") or {}).get("sid") != state.current_session_id:
+        tv_player_state.pop("pending_seek", None)  # a seek sent for this cast while it was being extracted still applies
     _issue_tv_command("load", target={
         "url": stream_url,
         "title": title,

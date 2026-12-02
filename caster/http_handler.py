@@ -40,6 +40,9 @@ TEMPLATE_FILE = os.path.join(BASE_DIR, "templates", "index.html")
 TV_TEMPLATE_FILE = os.path.join(BASE_DIR, "templates", "tv_player.html")
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
+PENDING_SEEK_SETTLE = 3  # seconds at the target before a seek sent while loading counts as done
+
+
 class TVCasterHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -180,9 +183,22 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
                 if ps["sid"] != state.current_session_id or time.time() - ps["ts"] > 90:
                     tv_player_state.pop("pending_seek", None)
                 elif tv_player_state["state"] == "PLAYING" and float(tv_player_state.get("duration") or 0) > 0:
-                    tv_player_state.pop("pending_seek", None)
-                    if abs(float(tv_player_state.get("position") or 0) - ps["target"]) > 5:
-                        tv_seek(ps["target"])
+                    # a loading player reports the seek target as its position, then jumps back to the cast's start:
+                    # done only once the position has stayed at the target for a few seconds
+                    now = time.time()
+                    ahead = float(tv_player_state.get("position") or 0) - ps["target"]
+                    if not -5 <= ahead <= 5 + (now - ps.get("sent", ps["ts"])) * 2.5:  # room for playback up to 2x
+                        if ps.get("tries", 0) < 3:
+                            ps["tries"] = ps.get("tries", 0) + 1
+                            ps["at_target_since"] = None
+                            ps["sent"] = now
+                            tv_seek(ps["target"])
+                        else:
+                            tv_player_state.pop("pending_seek", None)
+                    elif not ps.get("at_target_since"):
+                        ps["at_target_since"] = now
+                    elif now - ps["at_target_since"] >= PENDING_SEEK_SETTLE:
+                        tv_player_state.pop("pending_seek", None)
             rep_url = app_state.get("url")
             rep_ep = app_state.get("episode")
             rep_pos = float(tv_player_state.get("position") or 0)
@@ -202,6 +218,9 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
             opts = app_state.setdefault("opts", {})
             url = app_state.get("url") or ""
             cur_pos = int(tv_player_state.get("position") or 0)
+            params = json.dumps({k: v for k, v in data.items() if k != "action"}, ensure_ascii=False)[:200]
+            # who switched the episode / seeked: the access log alone only says "POST /api/tv/action"
+            print(f"[tv action] {action} {params} from {self.client_address[0]} at {cur_pos}s", flush=True)
 
             if action == "set_speed":
                 spd = data.get("speed", "1.0x")
@@ -283,6 +302,7 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
                     if state.current_session_id in active_sessions:
                         cancel_session(active_sessions[state.current_session_id])
                 tv_stop()
+                tv_player_state["stream_url"] = ""  # else the TV sees a live stream in the state and re-attaches to it
                 app_state["status"] = "idle"
                 app_state["status_text"] = "Остановлено"
                 self.send_json({"ok": True})
@@ -485,6 +505,7 @@ class TVCasterHandler(http.server.BaseHTTPRequestHandler):
                     if state.current_session_id in active_sessions:
                         cancel_session(active_sessions[state.current_session_id])
                 tv_stop()
+                tv_player_state["stream_url"] = ""  # else the TV sees a live stream in the state and re-attaches to it
                 app_state["status"] = "idle"
                 app_state["status_text"] = "Остановлено"
             elif action == "seek":
